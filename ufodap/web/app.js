@@ -610,12 +610,35 @@ function drawSpectrum(c, rf, compact) {
       g.fillStyle = "#d3e4ef"; g.font = "11px Consolas"; g.fillText(`${fx(f, 1)} MHz  ${fx(rf.row[i], 1)} dB`, Math.min(X(i) + 6, W - 170), Y(rf.row[i]) - 6); }
   }
 }
+// The engine keeps the waterfall (it fills while no page is open, and survives a restart); the page fetches
+// what it has not drawn yet. Rows are whole dB, one signed byte per cell.
 const rfRows = [];
+let wfSeq = 0, wfBusy = false;
+async function fetchWaterfall() {
+  if (wfBusy) return; wfBusy = true;
+  try {
+    const d = await (await fetch(`/api/rf/waterfall?since=${wfSeq}`)).json();
+    if (d.seq < wfSeq) { rfRows.length = 0; wfSeq = 0; wfBusy = false; return fetchWaterfall(); }  // engine restarted
+    const fresh = d.rows.map(([s, t, b64]) => {
+      const bin = atob(b64), row = new Int8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) row[i] = bin.charCodeAt(i) << 24 >> 24;
+      const prev = rfRows.length ? rfRows[rfRows.length - 1].t : t;
+      const r = { t, row, gap: t - prev > 900 };   // over 15 min with no rows: the engine was off
+      rfRows.push(r); return r;
+    });
+    if (rfRows.length > 1000) rfRows.splice(0, rfRows.length - 1000);
+    const first = wfSeq === 0; wfSeq = d.seq;
+    if (first) { redrawWaterfall($("#wfMini"), 2); redrawWaterfall($("#rfWf"), 24); }
+    else fresh.forEach(r => { pushWaterfall($("#wfMini"), r, 2); pushWaterfall($("#rfWf"), r, 24); });
+  } catch (e) { /* next state poll tries again */ }
+  wfBusy = false;
+}
 function redrawWaterfall(c, pad) {
   c.width = 0;  // force a fresh canvas, then replay history oldest -> newest
   rfRows.slice(-Math.ceil((c.clientHeight || 300) / 2)).forEach(r => pushWaterfall(c, r, pad));
 }
-function pushWaterfall(c, row, pad) {
+function pushWaterfall(c, r, pad) {
+  const row = r.row;
   const dpr = window.devicePixelRatio || 1, w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
   if (!w || !h) return;
   const g = c.getContext("2d");
@@ -625,6 +648,7 @@ function pushWaterfall(c, row, pad) {
   const x0 = pad * dpr, ww = w - x0 - 4 * dpr, img = g.createImageData(Math.max(1, Math.round(ww)), 1), n = row.length;
   for (let x = 0; x < img.width; x++) { const [r, gg, b] = wfColor(row[Math.min(n - 1, Math.floor(x / img.width * n))]); img.data.set([r, gg, b, 255], x * 4); }
   for (let k = 0; k < 2 * dpr; k++) g.putImageData(img, x0, k);
+  if (r.gap) { g.fillStyle = "rgba(211,228,239,.35)"; g.fillRect(x0, 0, ww, Math.max(1, dpr)); }
 }
 $("#rfSpec").onmousemove = e => { e.target._hover = e.offsetX; };
 $("#rfSpec").onmouseleave = e => { e.target._hover = undefined; };
@@ -917,10 +941,8 @@ function render() {
   if (S.rf.sweeps !== lastSweep) {
     lastSweep = S.rf.sweeps;
     if (S.rf.row.length) fitRfScale(S.rf);
-    rfRows.push(S.rf.row); if (rfRows.length > 400) rfRows.shift();
-    if (view === "ops") pushWaterfall($("#wfMini"), S.rf.row, 2);
-    if (view === "sensors") pushWaterfall($("#rfWf"), S.rf.row, 24);
   }
+  if (S.rf.wf_seq !== wfSeq) fetchWaterfall();
 }
 async function poll() {
   try {

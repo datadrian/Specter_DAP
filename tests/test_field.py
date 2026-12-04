@@ -547,6 +547,42 @@ class DirectSweep(unittest.TestCase):
         self.assertTrue(np.isfinite(sc.row).all())
 
 
+class RfWaterfall(unittest.TestCase):
+    """The engine keeps the waterfall whether or not a page is open, and a real receiver's survives a restart."""
+
+    def test_rows_are_kept_served_and_reloaded(self):
+        import base64
+        from ufodap.rf import RFScanner
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.deep_merge(config.DEFAULT, {"rf": {"source": "rtl_power", "f_start_mhz": 24.0, "f_stop_mhz": 1766.0, "bins": 1742}})
+            sc = RFScanner(cfg, d)
+            row = np.full(1742, -60.0)
+            row[1000] = -20.4                                   # one carrier, one bin wide
+            for _ in range(3):
+                sc._ingest(row)
+            w = sc.waterfall(0)
+            self.assertEqual((w["seq"], len(w["rows"]), w["cols"]), (3, 3, 800))
+            cells = np.frombuffer(base64.b64decode(w["rows"][-1][2]), np.int8)
+            self.assertEqual(cells.size, 800)
+            self.assertEqual(int(cells.max()), -20)            # the peak survives narrowing to 800 cells
+            self.assertAlmostEqual(int(np.argmax(cells)) / 800, 1000 / 1742, delta=0.003)
+            self.assertEqual(len(sc.waterfall(2)["rows"]), 1)  # only what the page has not drawn
+            sc.close()
+            again = RFScanner(cfg, d)
+            self.assertEqual(len(again.waterfall(0)["rows"]), 3)
+            other = RFScanner(config.deep_merge(cfg, {"rf": {"f_stop_mhz": 900.0}}), d)
+            self.assertEqual(other.waterfall(0)["rows"], [])   # another band starts afresh
+
+    def test_simulated_sweeps_are_not_saved(self):
+        from ufodap.rf import RFScanner
+        with tempfile.TemporaryDirectory() as d:
+            sc = RFScanner(config.deep_merge(config.DEFAULT, {"rf": {"source": "sim"}}), d)
+            sc._ingest(sc._sim_sweep())
+            sc.close()
+            self.assertEqual(os.listdir(d), [])
+            self.assertEqual(len(sc.waterfall(0)["rows"]), 1)
+
+
 class AlertsAndReports(unittest.TestCase):
     def test_push_is_off_without_a_topic(self):
         n = notify.Notifier({"notify": {"ntfy_topic": ""}})

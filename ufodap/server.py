@@ -174,6 +174,8 @@ def make_handler(app):
                     return self.wfile.write(jpg or b"")
                 if path == "/api/state":
                     return self._json({**m.state(), "stream_port": getattr(app, "stream_port", None)})
+                if path == "/api/rf/waterfall":
+                    return self._json(m.rf.waterfall(int(qs.get("since", ["0"])[0] or 0)))
                 if path == "/api/config":
                     return self._json(_redact(app.cfg, deep=False))
                 if path == "/api/netinfo":

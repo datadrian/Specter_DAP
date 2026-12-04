@@ -97,7 +97,7 @@ class Mission:
         self.satcat = astro.SatCatalog(cfg, self.data_dir, a["lat"], a["lon"], a["alt_m"])
 
         self.adsb = ADSBReceiver(cfg, self.ref, self.sites_enu, self.world)
-        self.rf = RFScanner(cfg)
+        self.rf = RFScanner(cfg, self.data_dir)
         self.sensors = EnvSensors(cfg)
         msdau.link_for(cfg)               # so the unit's GPS can be read even when its sensors are not selected
         self.weather = Weather(cfg, a["lat"], a["lon"])
@@ -146,6 +146,7 @@ class Mission:
         for th in (self.adsb, self.rf, self.sensors, self.weather, self.satcat):
             th.running = False
         self.adsb.close()
+        self.rf.close()
         proc = getattr(self.rf, "proc", None)
         if proc and proc.poll() is None:
             proc.terminate()

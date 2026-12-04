@@ -3,8 +3,10 @@
 Each sweep is compared to a slowly learned baseline per frequency bin; bins that
 rise more than trigger_db above it on two consecutive sweeps raise an RF trigger.
 """
+import base64
 import logging
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -44,8 +46,68 @@ def bin_spectrum(f_mhz, p_db, grid):
     return row
 
 
+WF_COLS = 800        # waterfall width: peak power in this many cells across the band
+WF_ROWS = 1000       # rows kept (a row per sweep, or per piece from the sensor unit)
+
+
+class Waterfall:
+    """The waterfall's history, kept by the engine so it fills whether or not a page is open, and saved to disk
+    (real receivers only) so it survives a restart. Rows are whole dB, one byte per cell."""
+
+    def __init__(self, freqs, source, path=None):
+        n = freqs.size
+        self.cols = min(WF_COLS, n)
+        self.starts = np.linspace(0, n, self.cols, endpoint=False).astype(int)
+        self.key = f"{source}|{float(freqs[0]):.3f}|{float(freqs[-1]):.3f}|{self.cols}"
+        self.rows = deque(maxlen=WF_ROWS)      # (seq, t, int8 row)
+        self.seq = 0
+        self.path = path
+        self.saved = 0.0
+        self._load()
+
+    def push(self, row, t=None):
+        r = np.asarray(row, float)
+        if not np.isfinite(r).any():
+            return
+        r = np.where(np.isfinite(r), r, np.nanmin(r))
+        cells = np.maximum.reduceat(r, self.starts)
+        self.seq += 1
+        self.rows.append((self.seq, t or time.time(), np.clip(np.round(cells), -128, 127).astype(np.int8)))
+        if self.path and time.time() - self.saved > 60:
+            self.save()
+
+    def since(self, seq):
+        return [x for x in self.rows if x[0] > seq]
+
+    def save(self):
+        if not self.path or not self.rows:
+            return
+        self.saved = time.time()
+        try:
+            rows = list(self.rows)
+            tmp = self.path + ".tmp.npz"
+            np.savez_compressed(tmp, key=np.array(self.key), t=np.array([x[1] for x in rows]),
+                                rows=np.stack([x[2] for x in rows]))
+            os.replace(tmp, self.path)
+        except Exception as e:                       # a full disk must not stop the receiver
+            log.warning("RF waterfall not saved: %s", e)
+
+    def _load(self):
+        if not self.path or not os.path.isfile(self.path):
+            return
+        try:
+            z = np.load(self.path)
+            if str(z["key"]) != self.key:        # another receiver or band: start afresh
+                return
+            for t, r in zip(z["t"], z["rows"]):
+                self.seq += 1
+                self.rows.append((self.seq, float(t), r.astype(np.int8)))
+        except Exception as e:
+            log.warning("RF waterfall history not read: %s", e)
+
+
 class RFScanner(threading.Thread):
-    def __init__(self, cfg):
+    def __init__(self, cfg, data_dir=None):
         super().__init__(daemon=True, name="rf")
         self.c = cfg["rf"]
         self.cfg = cfg
@@ -56,6 +118,9 @@ class RFScanner(threading.Thread):
         else:
             self.freqs = np.linspace(self.c["f_start_mhz"], self.c["f_stop_mhz"], self.c["bins"])
         self.row = np.full(self.freqs.size, np.nan)        # nothing measured yet
+        real = self.c["source"] in ("msdau", "rtl_power")  # simulated sweeps are never kept on disk
+        self.wf = Waterfall(self.freqs, self.c["source"],
+                            os.path.join(data_dir, "rf_waterfall.npz") if data_dir and real else None)
         self.baseline = None
         self.envelope = None
         self.threshold = None
@@ -276,7 +341,10 @@ class RFScanner(threading.Thread):
                         self.row = np.where(np.isnan(full), self.row, full)
                     k += 1
                     t_piece = time.time()
-                    if k == len(pieces):                # every piece seen: one complete sweep
+                    if k < len(pieces):                 # a waterfall row per piece, so it moves at a useful pace
+                        with self.lock:
+                            self.wf.push(self.row)
+                    else:                               # every piece seen: one complete sweep
                         self._ingest(full.copy())
                         self.pass_s = time.time() - t_pass
                         k, t_pass = 0, time.time()
@@ -312,6 +380,7 @@ class RFScanner(threading.Thread):
             learn = ~hot | (self.sweeps <= 30)
             self.envelope = np.where(learn, np.maximum(self.envelope - 0.02, row), self.envelope - 0.02)
             self.row = row
+            self.wf.push(row, now)
             self.history.append((now, row.astype(np.float32)))
             self.sweeps += 1
             self.active_trigger = None
@@ -338,13 +407,25 @@ class RFScanner(threading.Thread):
                 "baseline": [round(float(v), 1) for v in self.baseline] if self.baseline is not None else [],
                 "threshold": [round(float(v), 1) for v in self.threshold] if self.threshold is not None else [],
                 "trigger_db": self.c["trigger_db"], "active": self.active_trigger,
-                "triggers": list(self.triggers)[-8:], "sweeps": self.sweeps, "bands": BANDS,
+                "triggers": list(self.triggers)[-8:], "sweeps": self.sweeps, "bands": BANDS, "wf_seq": self.wf.seq,
                 "peak": self._peak(),
             }
 
     def _peak(self):
         i = int(np.nanargmax(self.row)) if np.isfinite(self.row).any() else 0
         return {"f_mhz": round(float(self.freqs[i]), 2), "dbm": round(float(self.row[i]), 1)}
+
+    def waterfall(self, since=0):
+        """Waterfall rows newer than since, for the page: whole dB as base64 bytes (signed)."""
+        with self.lock:
+            rows = self.wf.since(since)
+            return {"seq": self.wf.seq, "cols": self.wf.cols, "f_start": float(self.freqs[0]),
+                    "f_stop": float(self.freqs[-1]),
+                    "rows": [[s, round(t, 1), base64.b64encode(r.tobytes()).decode()] for s, t, r in rows]}
+
+    def close(self):
+        with self.lock:
+            self.wf.save()
 
     def rows_since(self, t0):
         with self.lock:
