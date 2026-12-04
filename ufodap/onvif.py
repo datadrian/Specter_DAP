@@ -31,10 +31,36 @@ class OnvifClient:
     def __init__(self, host, port, user, password, timeout=3.0):
         self.base = f"http://{host}:{port}/onvif"
         self.user, self.password, self.timeout = user, password, timeout
+        self.clock_offset = None        # camera clock minus ours; a login is time-stamped and must use the camera's
+
+    def camera_time(self):
+        """The camera's own UTC clock. Needs no login. None if it will not say."""
+        env = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope"><s:Body>'
+               '<GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/></s:Body></s:Envelope>')
+        req = urllib.request.Request(f"{self.base}/device_service", env.encode(),
+                                     {"Content-Type": "application/soap+xml; charset=utf-8"})
+        try:
+            x = urllib.request.urlopen(req, timeout=self.timeout).read().decode("utf-8", "replace")
+            u = x[x.index("UTCDateTime"):]
+            v = [int(re.search(rf"<[^>]*{t}>(\d+)<", u)[1]) for t in ("Year", "Month", "Day", "Hour", "Minute", "Second")]
+            return datetime.datetime(*v, tzinfo=datetime.timezone.utc)
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _now(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if self.clock_offset is None:
+            t = self.camera_time()
+            if t is None:
+                return now              # ask again next call
+            self.clock_offset = t - now
+            if abs(self.clock_offset.total_seconds()) < 5:
+                self.clock_offset = datetime.timedelta(0)
+        return now + self.clock_offset
 
     def _security(self):
         nonce = os.urandom(16)
-        created = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        created = self._now().strftime("%Y-%m-%dT%H:%M:%S.000Z")
         digest = base64.b64encode(hashlib.sha1(nonce + created.encode() + self.password.encode()).digest()).decode()
         return (
             '<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/'

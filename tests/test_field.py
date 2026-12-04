@@ -219,6 +219,19 @@ class BuiltInAdsb(unittest.TestCase):
         self.assertEqual(d.reports(now=1.0), [])
 
 
+class CameraClock(unittest.TestCase):
+    def test_login_is_stamped_with_the_cameras_clock(self):
+        import datetime
+        from ufodap.onvif import OnvifClient
+        c = OnvifClient("192.0.2.1", 80, "u", "p")
+        c.camera_time = lambda: datetime.datetime(2000, 1, 19, 0, 54, 46, tzinfo=datetime.timezone.utc)
+        self.assertIn("<Created", c._security())
+        self.assertIn(">2000-01-19T00:5", c._security())
+        c = OnvifClient("192.0.2.1", 80, "u", "p")
+        c.camera_time = lambda: None                                   # camera silent: fall back to our clock
+        self.assertIn(">%d-" % datetime.datetime.now(datetime.timezone.utc).year, c._security())
+
+
 class DirectSweep(unittest.TestCase):
     """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
 
