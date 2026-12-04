@@ -34,6 +34,18 @@ from .sources import RTSPSource, rtsp_url
 log = logging.getLogger("ufodap.mission")
 
 
+def internet_ok(timeout=2.5):
+    """Can this PC reach the internet? Opens a connection and sends nothing."""
+    import socket
+    for host in ("api.adsb.lol", "celestrak.org"):
+        try:
+            socket.create_connection((host, 443), timeout=timeout).close()
+            return True
+        except OSError:
+            continue
+    return False
+
+
 class Mission:
     def __init__(self, cfg, rehearsal=False):
         self.cfg = cfg
@@ -240,6 +252,16 @@ class Mission:
         add("Satellite catalogue", True if "tracked" in sat else None, sat)
         if self.notifier.enabled:
             add("Push alerts", None if self.notifier.error else True, self.notifier.error or "ntfy topic set")
+        needs = [n for n, on in (("online aircraft", self.cfg["adsb"]["source"] in ("online", "hybrid")),
+                                 ("weather", self.cfg["weather"]["source"] == "open-meteo"),
+                                 ("satellite updates", self.cfg["satellites"]["source"] == "celestrak"),
+                                 ("push alerts", self.notifier.enabled)) if on]
+        if needs and not self.rehearsal:
+            ok = internet_ok()
+            add("Internet", True if ok else None,
+                f"reachable (used for {', '.join(needs)})" if ok else
+                f"not reachable - {', '.join(needs)} will not update. If Wi-Fi is connected, Windows may be sending "
+                f"internet traffic to the camera network: give the Ethernet adapter a fixed address with no gateway")
         return out
 
     def align(self, cam_id, ref, az=None, el=None):

@@ -10,8 +10,8 @@ Work through it top to bottom the first time.
 | What | Why | How |
 |---|---|---|
 | **sgp4** (Python package) | Names satellites (ISS, Starlink…) | `pip install sgp4` |
-| **Zadig** | Gives Windows the driver RTL-SDR dongles need | zadig.akeo.ie — see step 2 |
-| **rtl-sdr tools** | `rtl_test.exe`, `rtl_power.exe` and their DLLs | Any Windows build of the rtl-sdr tools (the RTL-SDR Blog release zip is the usual one). Unzip into `C:\ufodap\tools\` |
+| **Zadig** | Gives Windows the driver RTL-SDR dongles need | zadig.akeo.ie — see step 2. Skip it if the dongles already work in another SDR program on this PC |
+| **RTL-SDR driver library** | `rtlsdr.dll` and `libusb-1.0.dll`: dongle detection and the RF sweep use them directly | From any rtl-sdr Windows release, or copy them from another SDR program. Put both in `C:\ufodap\tools\` (a sub-folder is fine). `rtl_test.exe` / `rtl_power.exe` are not needed |
 | **dump1090** (or readsb) | Decodes aircraft from the ADS-B dongle | Any Windows build that accepts `--device-index N --net` (for example the MalcolmRobb or gvanem builds). Put `dump1090.exe` and its DLLs in `C:\ufodap\tools\` |
 | **ntfy** app (phone) | Push alerts | App Store / Google Play, free, no account |
 
@@ -25,7 +25,7 @@ airplanes.live as a backup, and sends the site position rounded to about 1 km.
 
 One dongle listens to aircraft (1090 MHz antenna), the other sweeps the RF spectrum (wideband antenna).
 
-1. Plug in **both** dongles. Run Zadig → *Options → List All Devices* → pick **Bulk-In, Interface (Interface 0)**
+1. Plug in **both** dongles. If Windows has never used them: run Zadig → *Options → List All Devices* → pick **Bulk-In, Interface (Interface 0)**
    → driver **WinUSB** → *Replace Driver*. Repeat for the second dongle (it appears as a second entry).
 2. In UFO DAP: *SETUP → RUN SETUP WIZARD → Sensors & Recording → AIRCRAFT → SDR DONGLE → DETECT DONGLES*.
    It lists each dongle with its number and serial, and tells you if a tool is missing from `tools\`.
@@ -82,7 +82,28 @@ A steady airliner should hold within a few percent of the view.
 *SETUP → DOWNLOAD DIAGNOSTICS* saves one zip with the logs, settings (passwords, PIN and push topic removed)
 and live readings — video reconnects, control errors, head report rate, measured video delay.
 
-## 4. Second camera and two-site networking
+## 4. Laptop on Wi-Fi with the cameras on a USB Ethernet adapter
+
+The usual field layout: Wi-Fi gives the laptop internet (online aircraft, weather, satellite updates, push
+alerts, phones for the remote view) and a USB Ethernet adapter goes to the PoE router or switch the cameras hang off.
+
+- **The two networks must use different address ranges.** For example Wi-Fi on `192.168.100.x` and cameras on
+  `192.168.1.x`. If the Wi-Fi you join is also `192.168.1.x`, Windows cannot tell them apart — change the camera
+  network's range.
+- **Keep internet on the Wi-Fi.** A PoE router that hands out addresses also announces itself as the way to the
+  internet, and Windows prefers a cable over Wi-Fi. If the internet drops when you plug the cameras in, give the
+  Ethernet adapter a fixed address with the gateway left blank: *Settings → Network → Ethernet → IP assignment →
+  Edit → Manual → IPv4*, address `192.168.1.50`, mask `255.255.255.0`, gateway and DNS empty.
+  A plain PoE switch (no router) needs this fixed address anyway, because nothing hands one out.
+- **UFO DAP looks on every adapter.** SCAN NETWORK in the wizard probes both networks, and the camera is reached
+  over the Ethernet side automatically.
+- **Pre-flight tells you.** When anything needs the internet there is an *Internet* line; each camera has a
+  *network link* line (reconnects, stalls).
+- **Phone / tablet view:** the wizard lists one address per network. Phones on the Wi-Fi use the Wi-Fi one.
+- **Power:** UFO DAP keeps the laptop awake while it runs. Still set *closing the lid → do nothing*, and in
+  Device Manager untick *Allow the computer to turn off this device to save power* for the USB Ethernet adapter.
+
+## 5. Second camera and two-site networking
 
 Triangulation needs both cameras reachable from the one control PC.
 
@@ -97,7 +118,7 @@ Triangulation needs both cameras reachable from the one control PC.
   for useful range measurements.
 - The pre-flight check has a line per camera for the link (reconnects, stalls).
 
-## 5. Phone / tablet view and push alerts
+## 6. Phone / tablet view and push alerts
 
 *SETUP → ALERTS · REMOTE VIEW.*
 
@@ -108,7 +129,7 @@ Triangulation needs both cameras reachable from the one control PC.
   phone or tablet on the same network. Remote devices can watch and add log notes; they cannot move cameras,
   change settings or go live.
 
-## 6. On the night
+## 7. On the night
 
 - **TONES** and **VOICE** (header) are separate switches: alert tones for a new lock, an unidentified
   target, sharp turns, RF/sensor anomalies and lost video; spoken callouts add the camera and bearing.
@@ -119,7 +140,7 @@ Triangulation needs both cameras reachable from the one control PC.
   into the project folder; it's also listed under EVENTS.
 - Recording stops opening new events when the disk falls below the reserve (default 2 GB) and says so.
 
-## 7. What has only been proven in the simulator
+## 8. What has only been proven in the simulator
 
 These were built from documentation and tested against the simulated camera; expect to adjust them
 on the first real session.
@@ -131,4 +152,5 @@ on the first real session.
 | Dahua degree readout | If the camera doesn't report angles, the angle step is skipped and optics still run | Calibration log |
 | Follow gains | Tuned on an ideal simulated head | Table above |
 | Video delay default (0.3 s) | Real value depends on codec settings and network | Calibration measures it |
+| RF sweep on a real dongle | Tested with a stand-in dongle only; levels are uncalibrated and a full 24–1700 MHz sweep takes several seconds | RF status line shows seconds per sweep |
 | dump1090 start-up | Builds differ in command-line options | ADS-B status line; run your own decoder if needed |

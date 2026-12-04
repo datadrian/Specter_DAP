@@ -126,6 +126,57 @@ class Calibration(unittest.TestCase):
         self.assertGreater(q_ok, q_rev + 3)
 
 
+class DirectSweep(unittest.TestCase):
+    """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
+
+    def test_sweep_finds_a_carrier_in_the_right_bin(self):
+        from ufodap import sdr
+        from ufodap.rf import RFScanner
+        tone_hz, rate = 433.9e6, RFScanner.RATE
+
+        class FakeDongle:
+            gain_db = 40.0
+
+            def __init__(self, index=0):
+                self.fc, self.rng = 0.0, np.random.default_rng(1)
+
+            def setup(self, sample_rate, gain_db=None):
+                pass
+
+            def tune(self, hz):
+                self.fc = hz
+                return True
+
+            def read(self, n_bytes):
+                n = n_bytes // 2
+                z = (self.rng.normal(0, 0.02, n) + 1j * self.rng.normal(0, 0.02, n))
+                if abs(tone_hz - self.fc) < rate / 2:
+                    z += 0.5 * np.exp(2j * np.pi * (tone_hz - self.fc) / rate * np.arange(n))
+                out = np.empty(n_bytes, np.uint8)
+                out[0::2] = np.clip(z.real * 127.5 + 127.5, 0, 255)
+                out[1::2] = np.clip(z.imag * 127.5 + 127.5, 0, 255)
+                return out.tobytes()
+
+            def close(self):
+                pass
+
+        real = (sdr.RtlSdr, sdr.load_library)
+        sdr.RtlSdr, sdr.load_library = FakeDongle, lambda: object()
+        try:
+            cfg = config.deep_merge(config.DEFAULT, {"rf": {"source": "rtl_power", "f_start_mhz": 400.0, "f_stop_mhz": 480.0, "bins": 80}})
+            sc = RFScanner(cfg)
+            ingest = sc._ingest
+            sc._ingest = lambda row: (ingest(row), setattr(sc, "running", False))
+            self.assertTrue(sc._native())
+        finally:
+            sdr.RtlSdr, sdr.load_library = real
+        self.assertEqual(sc.sweeps, 1)
+        peak = float(sc.freqs[int(np.argmax(sc.row))])
+        self.assertAlmostEqual(peak, 433.9, delta=1.1)            # bins are 1 MHz wide
+        self.assertGreater(sc.row.max() - np.median(sc.row), 25)  # carrier stands well clear of the noise
+        self.assertTrue(np.isfinite(sc.row).all())
+
+
 class AlertsAndReports(unittest.TestCase):
     def test_push_is_off_without_a_topic(self):
         n = notify.Notifier({"notify": {"ntfy_topic": ""}})

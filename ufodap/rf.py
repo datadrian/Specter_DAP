@@ -93,12 +93,71 @@ class RFScanner(threading.Thread):
     def inject_burst(self, f_mhz=None, dbm=-50, sweeps=6):
         self.sim_burst = [f_mhz or self.rng.uniform(200, 1650), sweeps, dbm]
 
-    # -------------------------------------------------------------- rtl_power
+    # -------------------------------------------------------------- direct sweep (rtlsdr.dll)
+    RATE, KEEP, NFFT, SEGS = 2_400_000, 2_000_000, 256, 24
+
+    def _native(self):
+        """Sweep the band by retuning the dongle ourselves. Returns False if the driver library is missing."""
+        from . import sdr
+        if sdr.load_library() is None:
+            return False
+        idx = int(self.c.get("device_index", 0))
+        try:
+            dev = sdr.RtlSdr(idx)
+        except sdr.SdrError as e:
+            self.status = f"NO SDR ({e})"
+            return True
+        got = False
+        try:
+            dev.setup(self.RATE, self.c.get("gain_db"))
+            f0, f1 = self.c["f_start_mhz"] * 1e6, self.c["f_stop_mhz"] * 1e6
+            centres = np.arange(f0 + self.KEEP / 2, f1 + self.KEEP / 2, self.KEEP)
+            n = self.NFFT * self.SEGS
+            win = np.hanning(self.NFFT).astype(np.float32)
+            fbin = np.fft.fftshift(np.fft.fftfreq(self.NFFT, 1.0 / self.RATE))
+            keep = np.abs(fbin) <= self.KEEP / 2
+            edges = np.linspace(f0, f1, self.c["bins"] + 1)
+            # Uncalibrated: scaled so a quiet band sits near the bottom of the display.
+            offset = -10.0 * math.log10(self.NFFT * float((win ** 2).sum())) - float(getattr(dev, "gain_db", 30.0)) - 20.0
+            self.status = f"LIVE RTL-SDR (dongle {idx})"
+            while self.running:
+                t0 = time.time()
+                row = np.full(self.c["bins"], -200.0)
+                for fc in centres:
+                    if not self.running:
+                        return True
+                    if not dev.tune(fc):
+                        continue
+                    dev.read(4096)                      # samples from before the tuner settled
+                    raw = dev.read(2 * n)
+                    if raw is None:
+                        raise sdr.SdrError("dongle stopped answering (unplugged?)")
+                    iq = (np.frombuffer(raw, np.uint8).astype(np.float32) - 127.5) / 127.5
+                    z = (iq[0::2] + 1j * iq[1::2]).reshape(self.SEGS, self.NFFT) * win
+                    p = (np.abs(np.fft.fftshift(np.fft.fft(z, axis=1), axes=1)) ** 2).mean(axis=0)
+                    mid = self.NFFT // 2
+                    p[mid - 1:mid + 2] = (p[mid - 3] + p[mid + 3]) / 2   # the tuner's own DC spike
+                    db = 10.0 * np.log10(p[keep] + 1e-12) + offset
+                    k = np.clip(np.searchsorted(edges, fc + fbin[keep]) - 1, 0, self.c["bins"] - 1)
+                    np.maximum.at(row, k, db)           # peak-hold: a narrow signal is not averaged away
+                seen = row > -199
+                if seen.any():
+                    row[~seen] = np.interp(self.freqs[~seen], self.freqs[seen], row[seen])
+                    self._ingest(row)
+                    got = True
+                    self.status = f"LIVE RTL-SDR (dongle {idx}, {time.time() - t0:.0f} s per sweep)"
+        except sdr.SdrError as e:
+            self.status = f"NO SDR ({e})" if not got else f"SDR stopped ({e})"
+        finally:
+            dev.close()
+        return True
+
+    # -------------------------------------------------------------- rtl_power (fallback)
     def _rtl_power(self):
         from . import sdr
         exe = sdr.find_tool("rtl_power")
         if not exe:
-            self.status = "NO SDR (rtl_power not found - see docs/FIELD_SETUP.md)"
+            self.status = "NO SDR (rtlsdr.dll not found in the tools folder - see docs/FIELD_SETUP.md)"
             return False
         step = (self.c["f_stop_mhz"] - self.c["f_start_mhz"]) / self.c["bins"]
         cmd = [exe, "-f", f"{self.c['f_start_mhz']}M:{self.c['f_stop_mhz']}M:{step:.3f}M",
@@ -138,9 +197,12 @@ class RFScanner(threading.Thread):
         if src == "rtl_power":
             # A real receiver was asked for: never substitute simulated data for it.
             while self.running:
-                self._rtl_power()
+                if not self._native():
+                    self._rtl_power()
+                if not self.running:
+                    return
                 log.warning("RF: %s", self.status)
-                for _ in range(100):
+                for _ in range(40):
                     if not self.running:
                         return
                     time.sleep(0.1)

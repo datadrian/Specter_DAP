@@ -76,7 +76,7 @@ The setup wizard (SETUP → RUN SETUP WIZARD) covers all of it:
   field of view, zoom table, pan/tilt direction, head speed, head lag and video delay.
 * **Aircraft (ADS-B)**: `receiver` (a second RTL-SDR dongle; UFO DAP runs dump1090), `online`
   (adsb.lol with airplanes.live as backup — free, no API key, position rounded to ~1 km), `hybrid`, `sim` or `off`.
-* **RF**: `rtl_power` on its own dongle (`rf.device_index`).
+* **RF**: a wideband sweep on its own dongle (`rf.device_index`), straight through `rtlsdr.dll` in `tools/` — no rtl_power needed.
 * **Sky catalogue**: bright stars, planets and the Moon are named offline; satellites need
   `pip install sgp4` and download public orbital elements from CelesTrak once a day.
 * **Sensor package**: `serial` — the device sends one JSON object per line.

@@ -549,7 +549,8 @@ function stepSensors() {
 }
 function dongleHtml() {
   const g = W.dongles; if (!g) return "";
-  const t = g.tools || {}, miss = [!t.rtl_test && "rtl_test.exe", !t.rtl_power && "rtl_power.exe", !t.adsb_decoder && "dump1090.exe (or readsb.exe)"].filter(Boolean);
+  const t = g.tools || {};
+  const miss = [!t.library && !(t.rtl_test && t.rtl_power) && "rtlsdr.dll + libusb-1.0.dll", !t.adsb_decoder && "dump1090.exe (or readsb.exe) for ADS-B from a dongle"].filter(Boolean);
   return `<div class="dongles">${(g.devices || []).map(x => `<div><b>DONGLE ${x.index}</b> ${esc(x.name)} <span class="dim">serial ${esc(x.serial || "—")}</span></div>`).join("")
     || `<div class="amber">${esc(g.error || "No dongles found.")}</div>`}
     ${miss.length ? `<div class="amber">Missing from C:\\ufodap\\tools: ${miss.join(", ")} — see docs/FIELD_SETUP.md.</div>` : ""}</div>`;

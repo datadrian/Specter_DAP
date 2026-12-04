@@ -68,6 +68,12 @@ def main():
                                                        backupCount=5, encoding="utf-8")])
     app = App(cfg, args.config)
     app.start()
+    if os.name == "nt":  # a laptop must not go to sleep in the middle of a watch
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+        except Exception:
+            pass
     host, port = cfg["system"]["http_host"], args.port or cfg["system"]["http_port"]
     if cfg.get("remote", {}).get("enabled") and cfg["remote"].get("pin"):
         host = "0.0.0.0"  # phones and tablets on the local network may connect (PIN required)
