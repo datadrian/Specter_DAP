@@ -232,6 +232,61 @@ class CameraClock(unittest.TestCase):
         self.assertIn(">%d-" % datetime.datetime.now(datetime.timezone.utc).year, c._security())
 
 
+class StarAlignment(unittest.TestCase):
+    LAT, LON, T = 36.2, -115.4, 1796371200.0          # a December night in Nevada
+
+    def sightings(self, d_az, d_el, lean=0.0, lean_az=0.0, clutter=30, seed=1):
+        """What a camera with a north error d_az and level error d_el would report, plus junk."""
+        from ufodap import starfix
+        rng = np.random.default_rng(seed)
+        out = []
+        for _, az, el in starfix.catalogue(self.T, self.LAT, self.LON, min_el=12):
+            el_read = el - d_el - lean * np.cos(np.radians(az - lean_az))
+            out.append(((az - d_az) % 360, el_read + rng.normal(0, 0.03), 500.0, self.T + rng.uniform(-30, 30)))
+        for _ in range(clutter):                        # faint stars, aircraft, lamps
+            out.append((rng.uniform(0, 360), rng.uniform(10, 75), 80.0, self.T))
+        return out
+
+    def test_recovers_an_unknown_north_and_level_error(self):
+        from ufodap import starfix
+        for d_az, d_el in ((137.4, -2.1), (-171.0, 1.3), (0.2, 0.0)):
+            r = starfix.solve(self.sightings(d_az, d_el), self.LAT, self.LON)
+            self.assertTrue(r["ok"], r)
+            self.assertAlmostEqual(r["d_az"], d_az, delta=0.15)
+            self.assertAlmostEqual(r["d_el"], d_el, delta=0.1)
+            self.assertGreaterEqual(r["n"], 8)
+
+    def test_reports_a_leaning_mount(self):
+        from ufodap import starfix
+        r = starfix.solve(self.sightings(20.0, 0.0, lean=0.35, lean_az=60.0, clutter=10), self.LAT, self.LON)
+        self.assertTrue(r["ok"], r)
+        self.assertAlmostEqual(r["level_deg"], 0.35, delta=0.12)
+        self.assertLess(abs((r["level_toward"] - 240 + 180) % 360 - 180), 25)
+
+    def test_refuses_a_sky_that_does_not_match(self):
+        from ufodap import starfix
+        junk = [s for s in self.sightings(0, 0, clutter=60) if s[2] < 100]
+        self.assertFalse(starfix.solve(junk, self.LAT, self.LON)["ok"])
+        self.assertFalse(starfix.solve(self.sightings(40.0, 0.0), -self.LAT, self.LON + 90)["ok"])   # wrong place
+        self.assertFalse(starfix.solve(junk[:3], self.LAT, self.LON)["ok"])
+
+    def test_finds_stars_in_a_picture(self):
+        from ufodap import starfix
+        rng = np.random.default_rng(4)
+        img = rng.normal(22, 3, (1080, 1920)).astype(np.float32)
+        img += np.linspace(0, 25, 1920)[None, :]                       # sky glow gradient
+        spots = [(300.3, 200.6, 200), (1500.0, 900.5, 120), (960.5, 540.5, 60)]
+        yy, xx = np.mgrid[0:1080, 0:1920]
+        for x, y, amp in spots:
+            img += amp * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * 1.3 ** 2))
+        img[600:700, 100:260] += 150                                   # the Moon / a lit cloud: not a star
+        got = starfix.detect_stars(img)
+        self.assertEqual(len(got), 3)
+        for (x, y, _), (gx, gy, _) in zip(spots, got):
+            self.assertAlmostEqual(gx, x, delta=0.3)
+            self.assertAlmostEqual(gy, y, delta=0.3)
+
+
 class DirectSweep(unittest.TestCase):
     """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
 

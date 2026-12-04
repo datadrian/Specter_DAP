@@ -401,9 +401,14 @@ function stepAim() {
       <span class="mono pose" data-pose></span>
       <button class="btn primary" data-sethome style="margin-left:auto">SET AS HOME</button>
     </div>
+    <div class="align">
+      <b>ALIGN AUTOMATICALLY FROM THE STARS</b>
+      <p>On a clear night the camera looks around the whole sky for about a minute, recognises the bright stars and planets, and works out true north and level by itself. Run the lens calibration below first, and use SKY MODE with focus locked. The site position and the PC clock must be right.</p>
+      <div class="arow"><button class="btn primary" data-staralign>★ ALIGN FROM STARS</button><span class="dim">the camera will move · results appear under Calibration below</span></div>
+    </div>
     ${d.simulated ? `<div class="dim" style="padding:8px 2px">Simulated cameras are already aligned to true north. Point it at the part of the sky you want to watch and press SET AS HOME.</div>` : `
     <div class="align">
-      <b>ALIGN TO TRUE NORTH</b>
+      <b>OR ALIGN BY HAND</b>
       <p>Point the camera exactly at the Moon (centre it, zoom in), then press ALIGN. UFO DAP works out the camera's north and level offsets from where the Moon really is.
         ${S.sky.moon.el < 3 ? `<span class="amber">The Moon is below the horizon now (${S.sky.moon.el.toFixed(0)}°)</span> — use a landmark with a known bearing instead.` : ""}</p>
       <div class="arow"><button class="btn" data-align="moon" ${S.sky.moon.el < 3 ? "disabled" : ""}>ALIGN TO MOON <span class="dim">(az ${S.sky.moon.az.toFixed(1)}° el ${S.sky.moon.el.toFixed(1)}°)</span></button>
@@ -463,6 +468,11 @@ function stepAim() {
       $("[data-prepout]", el).innerHTML = r.ok ? r.rows.map(x => `<div class="pf">${icon(x.ok)}<b>${esc(x.name)}</b><span>${esc(x.detail)}</span></div>`).join("")
         : `<div class="pf">${icon(false)}<b>Camera</b><span>${esc(r.error || "failed")}</span></div>`;
     });
+    $("[data-staralign]", el).onclick = async () => {
+      if (S.cal[d.id]) await api("calibrate", { cam: d.id, action: "discard" });
+      const r = await api("calibrate", { cam: d.id, action: "start", steps: ["stars"] });
+      if (!r.ok) toast(r.error || "could not start");
+    };
     $("[data-cal]", el).onclick = async e => {
       const b = e.target.closest("[data-calact]"); if (!b) return;
       const act = b.dataset.calact;
@@ -499,6 +509,9 @@ function calHtml(d) {
     const r = c.result, o = r.optics || {}, sp = r.speed || {}, z = r.zoom;
     const cell = (k, v) => `<div class="rv"><small>${k}</small><span>${v}</span></div>`;
     return `${log}<div class="calres">
+      ${r.stars ? cell("STARS RECOGNISED", r.stars.n + " · " + r.stars.stars.slice(0, 8).map(esc).join(", ")) : ""}
+      ${r.stars ? cell("NORTH / LEVEL CORRECTION", `${r.stars.d_az >= 0 ? "+" : ""}${r.stars.d_az.toFixed(2)}° · ${r.stars.d_el >= 0 ? "+" : ""}${r.stars.d_el.toFixed(2)}° (fit ${r.stars.rms_deg.toFixed(2)}°)`) : ""}
+      ${r.stars && r.stars.level_deg !== null ? cell("MOUNT LEAN", `${r.stars.level_deg.toFixed(1)}° low towards ${r.stars.level_toward}°`) : ""}
       ${o.hfov_wide_deg ? cell("FIELD OF VIEW (WIDE)", o.hfov_wide_deg.toFixed(2) + "°") : ""}
       ${o.hfov_wide_deg ? cell("PAN / TILT DIRECTION", (o.pan_reversed ? "pan reversed" : "pan normal") + " · " + (o.tilt_reversed ? "tilt reversed" : "tilt normal")) : ""}
       ${o.tilt_ratio ? cell("TILT SCALE", "×" + Number(o.tilt_ratio).toFixed(3)) : ""}

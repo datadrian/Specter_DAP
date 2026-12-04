@@ -13,7 +13,7 @@ import time
 import cv2
 import numpy as np
 
-from . import geo
+from . import astro, geo
 
 AIRLINES = ["AAL", "UAL", "DAL", "SWA", "ASA", "JBU", "FFT", "NKS", "SKW", "FDX", "UPS", "N"]
 
@@ -63,11 +63,24 @@ class SimWorld:
         phi = rs.uniform(0, 2 * math.pi, n)
         rxy = np.sqrt(1 - z * z)
         self.star_dirs = np.stack([rxy * np.sin(phi), rxy * np.cos(phi), z], axis=1)
-        mag = np.clip(6.5 - rs.exponential(1.3, n), -1.0, 6.5)  # many faint, few bright
+        mag = np.clip(6.5 - rs.exponential(1.3, n), 3.0, 6.5)   # the faint background; bright ones are real
         # Low-light camera response: compresses the magnitude range so faint stars show.
         self.star_bright = np.clip(255 * 10 ** (-0.22 * (mag - 1.0)), 0, 255).astype(np.float32)
         keep = self.star_bright > 14
         self.star_dirs, self.star_bright = self.star_dirs[keep], self.star_bright[keep]
+
+    def sky_points(self):
+        """Background stars plus the real bright stars and planets for the site and the clock."""
+        now = time.time()
+        if now - getattr(self, "_real_t", 0) > 20:
+            site = next(iter(self.cfg["sites"].values()))
+            objs = astro.bright_objects(now, site["lat"], site["lon"], min_el=0.5)
+            dirs = [geo.dir_from_azel(o["az"], o["el"]) for o in objs]
+            bright = [min(255.0, 255 * 10 ** (-0.22 * (o["mag"] - 1.0))) for o in objs]
+            self._real = (np.vstack([self.star_dirs] + dirs) if dirs else self.star_dirs,
+                          np.concatenate([self.star_bright, np.array(bright, np.float32)]))
+            self._real_t = now
+        return self._real
 
     # ----------------------------------------------------------------- spawns
     def _id(self):
@@ -388,10 +401,11 @@ class SimCameraSource(threading.Thread):
         hfov = pose["hfov"]
         fp = geo.focal_px(w, hfov)
         if night:
-            px, py, vis = geo.dirs_to_pixels(self.world.star_dirs, w, h, pose["az"], pose["el"], hfov)
+            star_dirs, star_bright = self.world.sky_points()
+            px, py, vis = geo.dirs_to_pixels(star_dirs, w, h, pose["az"], pose["el"], hfov)
             if vis.any():
                 xi, yi = px[vis].astype(int), py[vis].astype(int)
-                b = self.world.star_bright[vis] * (0.93 + 0.07 * np.random.random(vis.sum()))
+                b = star_bright[vis] * (0.93 + 0.07 * np.random.random(vis.sum()))
                 b = b.astype(np.float32)
                 col = np.stack([b * 0.95, b * 0.97, b], 1)
                 cur = img[yi, xi].astype(np.float32)

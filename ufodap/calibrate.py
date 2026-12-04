@@ -120,6 +120,65 @@ class Calibrator(threading.Thread):
             d.armed, d.follow = was
             d.det.reset()
 
+    # ------------------------------------------------------------ stars
+    def frame_full(self, n=6):
+        """Full-size average of n fresh frames, for finding stars."""
+        acc = None
+        for _ in range(n):
+            n0, t_end = self.d.frame_no, time.time() + 3
+            while self.d.frame_no == n0 and time.time() < t_end:
+                time.sleep(0.005)
+            g = self.d.last_gray
+            if g is None:
+                raise CalError("no video from the camera")
+            acc = g.astype(np.float32) if acc is None else acc + g
+        return acc / n
+
+    def step_stars(self):
+        """Sweep the sky, recognise the bright stars and planets, and work out north and level."""
+        from . import starfix
+        from .sensors import sun_azel
+        site = self.m.cfg["sites"][self.d.site_id]
+        lat, lon = site["lat"], site["lon"]
+        _, sun_el = sun_azel(time.time(), lat, lon)
+        if sun_el > -8 and not self.d.simulated:
+            raise CalError(f"the Sun is only {-sun_el:.0f} deg below the horizon - stars are not out yet")
+        hfov = geo.hfov_from_cfg(self.p, 1.0)
+        vfov = hfov * 9 / 16
+        rows = [(e, int(math.ceil(360 / (hfov * 0.8 / max(0.35, math.cos(math.radians(e)))))))
+                for e in (12 + vfov / 2, 12 + vfov * 1.35)]
+        az0 = self.home[0]
+        shots = [(az0 + 360.0 * k / n, e) for e, n in rows for k in range(n)]
+        self.note(f"looking at {len(shots)} patches of sky for bright stars")
+        dets, seen = [], 0
+        for i, (az, el) in enumerate(shots):
+            self._check()
+            self.goto(az, el, 1.0)
+            self.settle(quiet=0.9)
+            img = self.frame_full()
+            t, paz, pel, _ = self.true_pose()
+            t = time.time()
+            h, w = img.shape
+            found = starfix.detect_stars(img)
+            for x, y, flux in found:
+                a, e = geo.pixel_to_azel(x, y, w, h, paz, pel, hfov)
+                if e > 9:
+                    dets.append((a, e, flux, t))
+            seen += len(found)
+            if (i + 1) % 4 == 0:
+                self.note(f"{i + 1}/{len(shots)} patches, {seen} bright points so far")
+        r = starfix.solve(dets, lat, lon)
+        if not r["ok"]:
+            raise CalError(r["error"])
+        self.result["stars"] = r
+        self.note(f"recognised {r['n']} stars and planets ({', '.join(s.title() for s in r['stars'][:6])}"
+                  f"{'...' if r['n'] > 6 else ''}), fit error {r['rms_deg']:.2f} deg")
+        self.note(f"north is off by {r['d_az']:+.2f} deg, level by {r['d_el']:+.2f} deg",
+                  ok=True if abs(r["d_az"]) < 30 else None)
+        if r["level_deg"] is not None and r["level_deg"] > 0.5:
+            self.note(f"the mount leans {r['level_deg']:.1f} deg, low side towards bearing {r['level_toward']} - "
+                      f"level it for accurate pointing all round the sky", ok=None)
+
     # ------------------------------------------------------------ steps
     def step_angles(self):
         """Fit ONVIF units to the camera's own degree readout (Dahua)."""
@@ -390,6 +449,15 @@ class Calibrator(threading.Thread):
             if p.get(k) != v:
                 ch.append(f"{k}: {p.get(k)} -> {v}")
                 p[k] = v
+        st = r.get("stars")
+        if st and self.d.simulated:
+            ch.append(f"simulated camera is already aligned (measured {st['d_az']:+.2f} / {st['d_el']:+.2f} deg)")
+        elif st:
+            setv("north_offset_deg", round((p["north_offset_deg"] + st["d_az"]) % 360.0, 3))
+            setv("tilt_offset", round(p["tilt_offset"] + st["d_el"], 3))
+            p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if set(r) <= {"stars"}:
+            return ch
         if "angles" in r:
             self._saved_angles = None  # already live
             ch.append(f"angle mapping fitted to the camera's degree readout ({r['angles']['fit_error_deg']} deg error)")

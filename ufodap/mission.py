@@ -759,7 +759,7 @@ class Mission:
             if not d.connected:
                 return {"ok": False, "error": "no video from this camera"}
             steps = tuple(x for x in c.get("steps", ("angles", "optics", "zoom", "speed"))
-                          if x in ("angles", "optics", "zoom", "speed"))
+                          if x in ("angles", "optics", "zoom", "speed", "stars"))
             self.cal[d.id] = Calibrator(d, self, steps)
             self.cal[d.id].start()
             self.say(d.name, f"calibration started ({', '.join(steps)})")
