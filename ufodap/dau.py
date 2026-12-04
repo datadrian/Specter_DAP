@@ -1,0 +1,315 @@
+"""Data Acquisition Unit: one camera's pipeline (video -> detect -> track -> PTZ follow -> overlay)."""
+import logging
+import math
+import threading
+import time
+from collections import deque
+
+import cv2
+import numpy as np
+
+from . import geo, hud
+from .detect import SkyDetector
+from .track import MultiTracker, TargetLock
+
+log = logging.getLogger("ufodap.dau")
+
+
+class DAU(threading.Thread):
+    def __init__(self, cam_cfg, cfg, site_id, site, site_enu, source, ptz, mission):
+        super().__init__(daemon=True, name=f"dau-{cam_cfg['id']}")
+        self.cfg, self.cam = cfg, cam_cfg
+        self.id, self.name, self.model = cam_cfg["id"], cam_cfg["name"], cam_cfg["model"]
+        self.site_id, self.site_name, self.site_enu = site_id, site["name"], site_enu
+        self.source, self.ptz, self.mission = source, ptz, mission
+        self.simulated = getattr(source, "simulated", False)
+        self.W, self.H = cfg["processing"]["width"], cfg["processing"]["height"]
+        self.det = SkyDetector(cfg, self.W, self.H)
+        self.mt = MultiTracker(cfg)
+        self.tc, self.fc = cfg["track"], cfg["follow"]
+        self.armed = False  # GO LIVE arms detection; standby only watches
+        self.follow = True
+        self.auto_zoom = cfg["follow"].get("auto_zoom", True)
+        self.debug_view = False
+        self.lock = None
+        self.pending_lock = None
+        self.no_autolock_until = 0.0
+        self.ignored_tracks = set()
+        self.skip_hex = {}
+        self.cue_hint = None
+        self.last_lock_end = time.time()
+        self.went_home = True
+        self.frame_no = 0
+        self.proc_fps = 0.0
+        self.proc_ms = 0.0
+        self.native_res = (self.W, self.H)
+        self.pose = {"az": 0, "el": 0, "zoom": 1, "hfov": 58, "moving": False}
+        self.tracks = []
+        self.jpeg = None
+        self.jpeg_seq = 0
+        self.jpeg_cond = threading.Condition()
+        self.ring = deque()
+        self.ring_s = cfg["record"]["pre_s"]
+        self.q = cfg["processing"].get("jpeg_quality", 80)
+        self.running = True
+        self.connected = False
+        self.last_identify = 0.0
+        self.last_turns = 0.0
+
+    # ------------------------------------------------------------ commands
+    def lock_at(self, x, y):
+        self.pending_lock = (float(x), float(y))
+
+    def release(self, ignore=True, why="released by operator"):
+        lk = self.lock
+        if lk:
+            self.mission.on_lock_end(self, lk, why)
+        self.lock = None
+        self.no_autolock_until = time.time() + 3.0
+        if ignore:
+            self.ignored_tracks.update(t.id for t in self.tracks if t.confirmed)
+        self.ptz.stop()
+
+    def mode_label(self):
+        if self.lock:
+            if self.lock.misses > 0:
+                return "COAST"
+            return "FOLLOW" if self.follow else "TRACK"
+        return "SEARCH" if self.armed else "STANDBY"
+
+    def preroll(self):
+        return list(self.ring)
+
+    # ------------------------------------------------------------ loop
+    def run(self):
+        seq = 0
+        t_fps, n_fps = time.time(), 0
+        while self.running:
+            r = self.source.read(seq, timeout=1.0)
+            if r is None:
+                self.connected = False
+                self._no_signal()
+                continue
+            self.connected = True
+            seq, ts, proc, full, meta = r
+            t0 = time.perf_counter()
+            if proc is None:
+                proc = cv2.resize(full, (self.W, self.H), interpolation=cv2.INTER_AREA)
+                self.native_res = (full.shape[1], full.shape[0])
+            try:
+                self._process(ts, proc, full if full is not None else proc, meta)
+            except Exception:
+                log.exception("%s: processing error", self.id)
+            self.proc_ms = 0.9 * self.proc_ms + 0.1 * (time.perf_counter() - t0) * 1000
+            n_fps += 1
+            now = time.time()
+            if now - t_fps >= 1.0:
+                self.proc_fps = n_fps / (now - t_fps)
+                t_fps, n_fps = now, 0
+
+    def _process(self, ts, proc, full, meta):
+        self.frame_no = self.frame_no % 9999 + 1
+        pose = meta.get("pose") or self.ptz.status(ts)
+        self.pose = pose
+        W, H, hfov = self.W, self.H, pose["hfov"]
+        gray = SkyDetector.preprocess(proc)
+        moving = pose["moving"]
+        if moving:
+            self.det.reset()
+            self.mt.clear()
+            self.tracks = []
+        else:
+            dets = self.det.detect_motion(gray)
+            self.tracks = self.mt.update(dets, ts)
+            for tr in self.tracks:
+                if tr.confirmed:
+                    az, el = geo.pixel_to_azel(tr.x, tr.y, W, H, pose["az"], pose["el"], hfov)
+                    tr.azel.append((ts, az, el))
+
+        # Acquire
+        if self.pending_lock:
+            x, y = self.pending_lock
+            self.pending_lock = None
+            if self.lock:
+                self.mission.on_lock_end(self, self.lock, "operator re-designated")
+            self.lock = TargetLock(x, y, ts, source="manual")
+            self.lock.add_azel(ts, *geo.pixel_to_azel(x, y, W, H, pose["az"], pose["el"], hfov))
+            self.mission.on_lock_start(self, self.lock)
+        if self.lock is None and self.armed and ts > self.no_autolock_until:
+            best = self._pick_candidate(ts)
+            if best:
+                self.lock = TargetLock(best.x, best.y, ts, best.w, best.h, best.vx, best.vy, "auto", best)
+                self.lock.add_azel(ts, *geo.pixel_to_azel(best.x, best.y, W, H, pose["az"], pose["el"], hfov))
+                self.ignored_tracks.add(best.id)
+                self.mission.on_lock_start(self, self.lock)
+
+        lk = self.lock
+        if lk:
+            self._update_lock(lk, ts, gray, pose)
+        elif self.follow and not self.went_home and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
+            self.ptz.go_home()
+            self.went_home = True
+
+        aircraft = self.mission.aircraft_cache
+        img = proc.copy()
+        if self.debug_view and self.det.diff_vis is not None:
+            dv = np.clip(self.det.diff_vis * (255.0 / max(1.0, self.det.last_threshold * 2)), 0, 255).astype(np.uint8)
+            img = cv2.applyColorMap(dv, cv2.COLORMAP_INFERNO)
+        hud.draw(img, self, pose, ts, self.tracks, self.lock, aircraft, self.mission.recording,
+                 self.mission.hud_state)
+        ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.q])
+        jpg = jpg.tobytes()
+        with self.jpeg_cond:
+            self.jpeg = jpg
+            self.jpeg_seq += 1
+            self.jpeg_cond.notify_all()
+        self.ring.append((ts, jpg))
+        while self.ring and ts - self.ring[0][0] > self.ring_s:
+            self.ring.popleft()
+        lk = self.lock
+        row = [hud.utc_iso(ts), f"{ts:.3f}", self.frame_no, self.mode_label(),
+               lk.id if lk else "", f"{lk.x:.1f}" if lk else "", f"{lk.y:.1f}" if lk else "",
+               f"{lk.w:.1f}" if lk else "", f"{lk.h:.1f}" if lk else "",
+               f"{lk.az:.4f}" if lk else "", f"{lk.el:.4f}" if lk else "", f"{lk.rate[2]:.3f}" if lk else "",
+               f"{pose['az']:.4f}", f"{pose['el']:.4f}", f"{pose['zoom']:.2f}", f"{hfov:.3f}",
+               int(bool(pose.get("cmd_active"))), lk.classification if lk else ""]
+        self.mission.on_frame(self, ts, jpg, full, row, lk)
+
+    def _update_lock(self, lk, ts, gray, pose):
+        W, H, hfov = self.W, self.H, pose["hfov"]
+        pred = None
+        if len(lk.azel) >= 2:
+            raz, rel, _ = lk.rate
+            dt = min(1.0, ts - lk.azel[-1][0])
+            p = geo.azel_to_pixel(lk.az + raz * dt, lk.el + rel * dt, W, H, pose["az"], pose["el"], hfov)
+            if p and -50 < p[0] < W + 50 and -50 < p[1] < H + 50:
+                pred = p
+        px, py = pred or lk.predict(ts)
+        size = max(lk.w, lk.h)
+        roi = self.tc["lock_roi_px"] + size * 2 + min(lk.misses, 10) * 8
+        dets = self.det.detect_local(gray, px, py, roi, obj_size=size)
+        found = lk.update(dets, ts, max(25.0, size * 2), pred)
+        if found:
+            az, el = geo.pixel_to_azel(lk.x, lk.y, W, H, pose["az"], pose["el"], hfov)
+            lk.add_azel(ts, az, el)
+        if ts - self.last_turns > 0.5:
+            self.last_turns = ts
+            lk.turns = geo.find_sharp_turns(lk.azel, self.tc["sharp_turn_deg"], self.tc["sharp_turn_window_s"])
+        if ts - self.last_identify > 0.25:
+            self.last_identify = ts
+            self.mission.identify(self, lk, ts)
+        rel_s = self.fc.get("release_identified_s", 0)
+        lost = lk.misses > self.tc["lock_max_misses"] or not (-80 < lk.x < W + 80 and -80 < lk.y < H + 80)
+        if rel_s and lk.identified_since and ts - lk.identified_since > rel_s:
+            self.mission.on_lock_end(self, lk, f"identified as {lk.classification}, released")
+            if lk.match and lk.match.get("hex"):
+                self.skip_hex[lk.match["hex"]] = ts + self.fc.get("skip_identified_s", 180)
+            self._drop_lock(ts)
+            return
+        if lost:
+            self.mission.on_lock_end(self, lk, "target lost")
+            self._drop_lock(ts)
+            return
+        if self.follow and lk.misses < 15 and len(lk.azel) >= 2:
+            self._follow(lk, pose)
+
+    def _pick_candidate(self, ts):
+        """Best confirmed candidate, skipping aircraft already identified and released."""
+        self.skip_hex = {h: u for h, u in self.skip_hex.items() if u > ts}
+        cands = sorted((t for t in self.tracks if t.confirmed and t.misses == 0 and t.id not in self.ignored_tracks),
+                       key=lambda t: -t.hits * t.contrast)
+        hint = self.cue_hint if self.cue_hint and self.cue_hint[2] > ts else None
+        if hint:
+            # After a cue from another site, take the candidate nearest the cued direction.
+            near = [(geo.ang_sep(t.azel[-1][1], t.azel[-1][2], hint[0], hint[1]), t) for t in cands if t.azel]
+            near = [n for n in near if n[0] < max(4.0, self.pose["hfov"] * 0.4)]
+            cands = [t for _, t in sorted(near, key=lambda n: n[0])] or cands
+        for tr in cands:
+            if self.skip_hex and tr.azel:
+                m = self.mission.adsb.match(self.site_id, tr.azel[-1][1], tr.azel[-1][2], ts)
+                if m and m[0]["hex"] in self.skip_hex:
+                    self.ignored_tracks.add(tr.id)
+                    continue
+            return tr
+        return None
+
+    def _drop_lock(self, ts):
+        self.lock = None
+        self.last_lock_end = ts
+        self.went_home = False
+        self.no_autolock_until = ts + 1.0
+        self.ptz.stop()
+        self.det.reset()
+        self.mt.clear()
+
+    def _follow(self, lk, pose):
+        fc = self.fc
+        raz, rel, tot = lk.rate
+        err_az = geo.wrap180(lk.az - pose["az"])
+        err_el = lk.el - pose["el"]
+        db = pose["hfov"] * fc["deadband_frac"]
+        if abs(err_az) * math.cos(math.radians(lk.el)) < db and abs(err_el) < db and tot < db:
+            err_az = err_el = 0.0
+        kff = fc["kff"] if lk.hits > 8 else 0.3
+        rate_az = fc["kp"] * err_az + kff * raz
+        rate_el = fc["kp"] * err_el + kff * rel
+        zoom_rate = 0.0
+        if self.auto_zoom and lk.misses == 0 and lk.hits > 25:
+            frac = max(lk.w, lk.h) / self.W
+            off = math.hypot(err_az * math.cos(math.radians(lk.el)), err_el) / pose["hfov"]
+            want = fc.get("auto_zoom_target_frac", 0.035)
+            zmax = fc.get("auto_zoom_max", 12.0)
+            if off < 0.08:
+                if frac < want * 0.7 and pose["zoom"] < zmax:
+                    zoom_rate = 0.35
+                elif frac > want * 2.0 and pose["zoom"] > 1.05:
+                    zoom_rate = -0.35
+            elif off > 0.3 and pose["zoom"] > 1.05:
+                zoom_rate = -0.6
+        self.ptz.set_rates(rate_az, rate_el, zoom_rate, hold=0.4)
+
+    def _no_signal(self):
+        img = np.zeros((self.H, self.W, 3), np.uint8)
+        img[:] = (20, 14, 12)
+        hud.text(img, f"{self.name}  NO SIGNAL", (self.W // 2 - 150, self.H // 2), 0.9, hud.RED, 2)
+        err = getattr(self.source, "error", "") or "waiting for video"
+        hud.text(img, f"{getattr(self.source, 'label', '')}  {err}", (40, self.H // 2 + 40), 0.5, hud.DIM)
+        ok, jpg = cv2.imencode(".jpg", img)
+        with self.jpeg_cond:
+            self.jpeg = jpg.tobytes()
+            self.jpeg_seq += 1
+            self.jpeg_cond.notify_all()
+
+    def wait_jpeg(self, after, timeout=2.0):
+        with self.jpeg_cond:
+            self.jpeg_cond.wait_for(lambda: self.jpeg_seq > after, timeout)
+            return self.jpeg_seq, self.jpeg
+
+    def state(self):
+        lk = self.lock
+        p = self.pose
+        return {
+            "id": self.id, "name": self.name, "site": self.site_id, "site_name": self.site_name,
+            "model": self.model, "simulated": self.simulated, "connected": self.connected,
+            "source": getattr(self.source, "label", ""), "src_fps": round(getattr(self.source, "fps_meas", 0), 1),
+            "fps": round(self.proc_fps, 1), "proc_ms": round(self.proc_ms, 1), "frame_no": self.frame_no,
+            "native_res": list(self.native_res), "proc_res": [self.W, self.H],
+            "pose": {"az": round(p["az"], 3), "el": round(p["el"], 3), "zoom": round(p["zoom"], 2),
+                     "hfov": round(p["hfov"], 3), "moving": bool(p.get("moving")),
+                     "cmd_active": bool(p.get("cmd_active")), "ok": bool(p.get("ok", True)),
+                     "raw": p.get("raw")},
+            "ptz_kind": getattr(self.ptz, "kind", "?"), "ptz_error": getattr(self.ptz, "error", ""),
+            "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view,
+            "mode": self.mode_label(),
+            "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),
+            "noise_sigma": round(self.det.last_sigma, 2), "threshold": round(self.det.last_threshold, 1),
+            "lock": None if not lk else {
+                "id": lk.id, "x": round(lk.x, 1), "y": round(lk.y, 1), "w": round(lk.w, 1), "h": round(lk.h, 1),
+                "az": round(lk.az, 4), "el": round(lk.el, 4), "rate": [round(v, 3) for v in lk.rate],
+                "duration": round(lk.duration, 1), "misses": lk.misses, "hits": lk.hits,
+                "turns": [{"az": round(a, 3), "el": round(e, 3), "deg": round(d, 0)} for _, a, e, d in lk.turns],
+                "classification": lk.classification, "source": lk.source,
+                "ruleouts": getattr(lk, "ruleouts", {}), "polarity": lk.polarity,
+                "track": [[round(a, 4), round(e, 4)] for _, a, e in list(lk.azel)[-300::3]],
+            },
+        }

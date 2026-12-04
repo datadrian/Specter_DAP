@@ -1,0 +1,203 @@
+"""RF spectrum monitor: wideband power sweeps from an RTL-SDR (rtl_power) or the simulator.
+
+Each sweep is compared to a slowly learned baseline per frequency bin; bins that
+rise more than trigger_db above it on two consecutive sweeps raise an RF trigger.
+"""
+import logging
+import math
+import random
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
+
+import numpy as np
+
+log = logging.getLogger("ufodap.rf")
+
+BANDS = [
+    (88.0, 108.0, "FM BCST"), (108.0, 137.0, "AIRBAND"), (144.0, 148.0, "2M"), (156.0, 163.0, "MARINE/WX"),
+    (225.0, 400.0, "MIL AIR"), (420.0, 450.0, "70CM/ISM"), (470.0, 608.0, "UHF TV"), (698.0, 806.0, "LTE 700"),
+    (824.0, 894.0, "CELL 850"), (902.0, 928.0, "ISM 915"), (960.0, 1215.0, "DME/ADS-B"),
+    (1215.0, 1300.0, "GNSS L2/RADAR"), (1525.0, 1660.0, "GNSS/SATCOM"),
+]
+
+
+class RFScanner(threading.Thread):
+    def __init__(self, cfg):
+        super().__init__(daemon=True, name="rf")
+        self.c = cfg["rf"]
+        self.freqs = np.linspace(self.c["f_start_mhz"], self.c["f_stop_mhz"], self.c["bins"])
+        self.row = np.full(self.c["bins"], -100.0)
+        self.baseline = None
+        self.envelope = None
+        self.threshold = None
+        self.history = deque(maxlen=600)
+        self.triggers = deque(maxlen=50)
+        self.active_trigger = None
+        self.prev_hot = np.zeros(self.c["bins"], bool)
+        self.lock = threading.Lock()
+        self.running = True
+        self.status = "starting"
+        self.sweeps = 0
+        self.rng = random.Random(11)
+        self._sim_setup()
+
+    # -------------------------------------------------------------- sim
+    def _sim_setup(self):
+        r = self.rng
+        self.sim_carriers = []
+        for _ in range(14):
+            self.sim_carriers.append((round(r.uniform(88.1, 107.9), 1), r.uniform(-72, -42), 0.2))
+        self.sim_carriers += [(162.55, -84, 0.03), (1090.0, -200, 1.0)]
+        for ch in (14, 17, 20, 27, 31, 36):
+            f = 470 + (ch - 14) * 6 + 3
+            self.sim_carriers.append((f, r.uniform(-66, -55), 6.0))
+        self.sim_carriers += [(742.0, -58, 28.0), (881.0, -55, 25.0)]
+        self.sim_burst = None
+
+    def _sim_sweep(self):
+        r = self.rng
+        f = self.freqs
+        df = f[1] - f[0]
+        floor = -101 + 0.0018 * (f - f[0]) + np.random.normal(0, 1.4, f.size)
+        pw = 10 ** (floor / 10)
+
+        def add(fc, dbm, bw):
+            lo, hi = fc - max(bw, df) / 2, fc + max(bw, df) / 2
+            m = (f >= lo - df / 2) & (f <= hi + df / 2)
+            pw[m] += 10 ** ((dbm + np.random.normal(0, 1.0, m.sum())) / 10)
+
+        for fc, dbm, bw in self.sim_carriers:
+            if fc == 1090.0:
+                if r.random() < 0.85:
+                    add(fc, r.uniform(-74, -62), 1.0)
+                continue
+            add(fc, dbm, bw)
+        if r.random() < 0.35:
+            add(r.uniform(118, 136), r.uniform(-78, -64), 0.025)
+        if r.random() < 0.12:
+            add(433.92, r.uniform(-75, -60), 0.2)
+        if r.random() < 0.2:
+            add(915.0 + r.uniform(-10, 10), r.uniform(-78, -66), 0.5)
+        if self.sim_burst is None and r.random() < 1 / 300:
+            self.sim_burst = [r.uniform(200, 1650), r.randint(3, 8), r.uniform(-62, -48)]
+        if self.sim_burst:
+            add(self.sim_burst[0], self.sim_burst[2], 0.5)
+            self.sim_burst[1] -= 1
+            if self.sim_burst[1] <= 0:
+                self.sim_burst = None
+        return 10 * np.log10(pw)
+
+    def inject_burst(self, f_mhz=None, dbm=-50, sweeps=6):
+        self.sim_burst = [f_mhz or self.rng.uniform(200, 1650), sweeps, dbm]
+
+    # -------------------------------------------------------------- rtl_power
+    def _rtl_power(self):
+        exe = shutil.which("rtl_power")
+        if not exe:
+            self.status = "rtl_power not found"
+            return False
+        step = (self.c["f_stop_mhz"] - self.c["f_start_mhz"]) / self.c["bins"]
+        cmd = [exe, "-f", f"{self.c['f_start_mhz']}M:{self.c['f_stop_mhz']}M:{step:.3f}M",
+               "-i", str(max(1, int(self.c["interval_s"]))), "-g", str(self.c["gain_db"]), "-"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.status = "LIVE RTL-SDR"
+        fx, px, last_low = [], [], None
+        for line in proc.stdout:
+            if not self.running:
+                break
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 7:
+                continue
+            lo, step_hz = float(parts[2]), float(parts[4])
+            vals = [float(v) for v in parts[6:] if v not in ("", "nan", "-nan")]
+            if last_low is not None and lo < last_low and fx:
+                self._ingest(np.interp(self.freqs, np.array(fx) / 1e6, px))
+                fx, px = [], []
+            last_low = lo
+            fx += [lo + step_hz * (i + 0.5) for i in range(len(vals))]
+            px += vals
+        proc.terminate()
+        return True
+
+    # -------------------------------------------------------------- common
+    def run(self):
+        src = self.c["source"]
+        if src == "off":
+            self.status = "off"
+            return
+        if src == "rtl_power" and self._rtl_power():
+            return
+        if src == "rtl_power":
+            log.warning("RF: %s; falling back to simulator", self.status)
+        self.status = "SIM SDR"
+        while self.running:
+            self._ingest(self._sim_sweep())
+            time.sleep(self.c["interval_s"])
+
+    def _ingest(self, row):
+        now = time.time()
+        with self.lock:
+            if self.baseline is None:
+                self.baseline = row.copy()
+                self.envelope = row.copy()
+            # Threshold = the higher of (noise baseline + trigger_db) and (decaying max-hold + 6 dB).
+            # Signals that recur here (airband, ISM, ADS-B) raise the envelope and stop triggering;
+            # something new in a quiet part of the band still does.
+            thr = np.maximum(self.baseline + self.c["trigger_db"], self.envelope + 6.0)
+            self.threshold = thr
+            excess = row - self.baseline
+            hot = (row > thr) & (self.sweeps > 30)
+            confirmed = hot & self.prev_hot
+            self.prev_hot = hot
+            upd = np.where(row > self.baseline + self.c["trigger_db"], self.baseline + 0.01 * excess,
+                           self.baseline * 0.95 + row * 0.05)
+            self.baseline = upd if self.sweeps > 5 else self.baseline * 0.7 + row * 0.3
+            # Max-hold learns quickly during warm-up, then only from signals that don't trigger.
+            learn = ~hot | (self.sweeps <= 30)
+            self.envelope = np.where(learn, np.maximum(self.envelope - 0.02, row), self.envelope - 0.02)
+            self.row = row
+            self.history.append((now, row.astype(np.float32)))
+            self.sweeps += 1
+            self.active_trigger = None
+            if confirmed.any() and self.sweeps > 10:
+                i = int(np.argmax(np.where(confirmed, excess, -999)))
+                trig = {"t": now, "f_mhz": round(float(self.freqs[i]), 2), "excess_db": round(float(excess[i]), 1),
+                        "dbm": round(float(row[i]), 1), "band": band_name(self.freqs[i])}
+                self.active_trigger = trig
+                if not self.triggers or now - self.triggers[-1]["t"] > 5 \
+                        or abs(self.triggers[-1]["f_mhz"] - trig["f_mhz"]) > 5:
+                    self.triggers.append(trig)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "status": self.status, "f_start": float(self.freqs[0]), "f_stop": float(self.freqs[-1]),
+                "row": [round(float(v), 1) for v in self.row],
+                "baseline": [round(float(v), 1) for v in self.baseline] if self.baseline is not None else [],
+                "threshold": [round(float(v), 1) for v in self.threshold] if self.threshold is not None else [],
+                "trigger_db": self.c["trigger_db"], "active": self.active_trigger,
+                "triggers": list(self.triggers)[-8:], "sweeps": self.sweeps, "bands": BANDS,
+                "peak": self._peak(),
+            }
+
+    def _peak(self):
+        i = int(np.argmax(self.row))
+        return {"f_mhz": round(float(self.freqs[i]), 2), "dbm": round(float(self.row[i]), 1)}
+
+    def rows_since(self, t0):
+        with self.lock:
+            return [(t, r) for t, r in self.history if t >= t0]
+
+
+def band_name(f):
+    for lo, hi, name in BANDS:
+        if lo <= f <= hi:
+            return name
+    return "UNALLOCATED/OTHER"
+
+
+def dbm_to_s(dbm):
+    return max(0, min(9, int(math.floor((dbm + 127) / 6))))

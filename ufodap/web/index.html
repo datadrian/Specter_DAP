@@ -1,0 +1,168 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UFO DAP</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><ellipse cx='16' cy='18' rx='14' ry='5' fill='none' stroke='%233cc8f5' stroke-width='2'/><path d='M9 16a7 6 0 0 1 14 0' fill='none' stroke='%233cc8f5' stroke-width='2'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  /* Fallback in case this file is opened directly instead of through the engine. */
+  html, body { background: #04070b; color: #d3e4ef; }
+  .brand svg { width: 30px; height: 30px; }
+  #direct { display: none; }
+  html.direct #app, html.direct #toast { display: none; }
+  html.direct #direct { display: flex; position: fixed; inset: 0; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    font: 15px "Bahnschrift", "Segoe UI", sans-serif; text-align: center; padding: 20px; }
+  #direct svg { width: 90px; height: 90px; }
+  #direct b { font-size: 30px; letter-spacing: 8px; }
+  #direct span { color: #6d879b; max-width: 520px; line-height: 1.5; }
+  #direct code { color: #3cc8f5; font: 14px Consolas, monospace; }
+</style>
+<script>if (!/^https?:$/.test(location.protocol)) document.documentElement.classList.add("direct");</script>
+</head>
+<body>
+<div id="direct">
+  <svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="none" stroke="#1f3d55"/><ellipse cx="16" cy="18" rx="12" ry="4" fill="none" stroke="#3cc8f5" stroke-width="1.6"/><path d="M10 16.5a6 5.5 0 0 1 12 0" fill="none" stroke="#3cc8f5" stroke-width="1.6"/><circle cx="16" cy="16" r="1.4" fill="#ff4d5e"/></svg>
+  <b>UFO DAP</b>
+  <span>This is the interface file on its own. Start UFO DAP with <code>UFO DAP.bat</code> and it opens the full mission-control window,
+    served by the engine at <code>http://127.0.0.1:8040/</code>.</span>
+</div>
+<div id="app">
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="none" stroke="#1f3d55"/><ellipse cx="16" cy="18" rx="12" ry="4" fill="none" stroke="#3cc8f5" stroke-width="1.6"/><path d="M10 16.5a6 5.5 0 0 1 12 0" fill="none" stroke="#3cc8f5" stroke-width="1.6"/><circle cx="16" cy="16" r="1.4" fill="#ff4d5e"/></svg>
+    </div>
+    <div class="title"><b>UFO DAP</b><span id="projLine">OPTICAL TRACKING · MULTI-SENSOR ACQUISITION</span></div>
+    <div class="chips" id="chips"></div>
+    <div class="spacer"></div>
+    <div class="rec" id="rec"><i></i><span id="recText">REC</span></div>
+    <div class="standby" id="standbyPill">STANDBY · NOT RECORDING</div>
+    <div class="livebadge" id="liveBadge"><i></i><b>LIVE</b><span id="liveTimer">00:00:00</span><small id="liveEv">0 EVENTS</small></div>
+    <button class="gobtn" id="goBtn" title="Arm detection, tracking and recording on every camera">▶ GO LIVE</button>
+    <div class="clock"><b id="utc">--:--:--</b><span id="clockSub">UTC</span></div>
+  </header>
+
+  <nav>
+    <button data-view="ops" class="active" title="Live operations (1)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/></svg>OPS</button>
+    <button data-view="sensors" title="RF, sensors, air traffic (2)">
+      <svg viewBox="0 0 24 24"><path d="M2 18 6 10l3 5 4-11 3 8 2-3 4 9"/></svg>SENSORS</button>
+    <button data-view="events" title="Recorded events and submissions (3)">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/></svg>EVENTS</button>
+    <button data-view="setup" title="Setup and tuning (4)">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg>SETUP</button>
+    <div class="navsep"></div>
+  </nav>
+
+  <main>
+    <!-- ================= OPS ================= -->
+    <section class="view active" id="v-ops">
+      <div id="camSlots" style="display:contents"></div>
+      <div class="panel" id="tgtPanel">
+        <div class="ph"><b>TARGET ANALYSIS</b><span>IDENTIFICATION &amp; RULE-OUTS</span></div>
+        <div class="pb" id="targets"></div>
+      </div>
+      <div class="panel" id="triPanel">
+        <div class="ph"><b>TRIANGULATION</b><span id="triSub">2-SITE FIX</span><div class="r" id="triQ"></div></div>
+        <div class="pb" style="display:flex;flex-direction:column;gap:8px">
+          <div class="tri" id="tri"></div>
+          <div class="opsbottom">
+            <div class="minirf"><div class="cap">RF 24–1700 MHz</div><canvas id="rfMini"></canvas><canvas id="wfMini"></canvas></div>
+            <div class="minisky"><div class="cap">SKY · SITE ALPHA</div><canvas id="skyOps"></canvas></div>
+          </div>
+        </div>
+      </div>
+      <div class="rail">
+        <div class="panel">
+          <div class="ph"><b>TACTICAL</b><span>SITES · BEARINGS · ADS-B</span>
+            <div class="r"><button class="btn" id="mapZoomOut">−</button><span id="mapRange" class="dim">20 km</span><button class="btn" id="mapZoomIn">+</button></div></div>
+          <div class="pb" style="padding:0"><canvas id="map"></canvas></div>
+        </div>
+        <div class="panel">
+          <div class="ph"><b>EVENT LOG</b><div class="r"><button class="btn" id="markBtn" title="Add an operator note to the log (M)">MARK</button></div></div>
+          <div class="pb log" id="log"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SENSORS ================= -->
+    <section class="view" id="v-sensors">
+      <div class="panel" id="rfBig">
+        <div class="ph"><b>RF SPECTRUM</b><span id="rfStatus"></span><div class="r" id="rfPeak"></div></div>
+        <div class="pb"><canvas id="rfSpec"></canvas><canvas id="rfWf"></canvas></div>
+      </div>
+      <div class="panel" style="grid-row:1/3;grid-column:2">
+        <div class="ph"><b>SKY</b><span>FROM SITE ALPHA</span><div class="r" id="skySub"></div></div>
+        <div class="pb" style="padding:0;flex:none;height:440px"><canvas id="sky"></canvas></div>
+        <div class="ph" style="border-top:1px solid var(--line)"><b>AIR TRAFFIC</b><span id="adsbStatus"></span></div>
+        <div class="pb" style="padding:0"><table><thead><tr><th>CALLSIGN</th><th>HEX</th><th>ALT FT</th><th>GS KT</th><th>TRK</th><th>AZ</th><th>EL</th><th>RNG KM</th></tr></thead><tbody id="acTable"></tbody></table></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><b>SENSOR PACKAGE</b><span id="sensStatus"></span><div class="r" id="wxLine"></div></div>
+        <div class="pb"><div class="tiles" id="tiles"></div></div>
+      </div>
+    </section>
+
+    <!-- ================= EVENTS ================= -->
+    <section class="view" id="v-events">
+      <div class="panel">
+        <div class="ph"><b>EVENT LIBRARY</b><div class="r"><span id="evCount" class="dim"></span></div></div>
+        <div class="pb evlist" id="evList"></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><b id="evTitle">NO EVENT SELECTED</b><div class="r" id="evTags"></div></div>
+        <div class="pb" id="evDetail"><div class="empty">Select an event on the left to review its video and data.</div></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><b>DATA SUBMISSION</b><span>PACKAGE FOR REVIEW</span></div>
+        <div class="pb form">
+          <label>CONTRIBUTOR (SURNAME)</label><input id="sContrib" placeholder="e.g. Smith">
+          <label>SENSOR LOCATION(S)</label><input id="sLoc" placeholder="description, lat/lon optional">
+          <label>SENSOR TYPE(S)</label><input id="sTypes" placeholder="e.g. Dahua 5A825 PTZ x2, RTL-SDR">
+          <label>NARRATIVE</label><textarea id="sNarr" placeholder="What was observed, conditions, who was present..."></textarea>
+          <div class="row"><div><label>START (S INTO CLIPS)</label><input id="sStart" type="number" value="0"></div>
+            <div><label>STOP (S, 0 = FULL)</label><input id="sStop" type="number" value="0"></div></div>
+          <label>EVENTS INCLUDED</label><div id="sEvents" class="mono dim" style="font-size:11px">Tick events in the library.</div>
+          <div style="display:flex;gap:6px;margin-top:10px"><button class="btn big" id="sBuild">BUILD PACKAGE</button></div>
+          <label style="margin-top:14px">PACKAGES</label><div id="sList" class="files"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= SETUP ================= -->
+    <section class="view" id="v-setup">
+      <div class="panel"><div class="ph"><b>DETECTION &amp; TRACKING</b></div><div class="pb" id="setA"></div></div>
+      <div class="panel"><div class="ph"><b>FOLLOW · RECORDING · SENSORS</b></div><div class="pb" id="setB"></div></div>
+      <div class="panel"><div class="ph"><b>PROJECT · CAMERAS · SITES</b></div><div class="pb" id="setC"></div></div>
+    </section>
+  </main>
+</div>
+<!-- ================= GO LIVE / END SESSION ================= -->
+<div class="modal" id="goModal"><div class="mbox">
+  <div class="mh"><b id="goTitle">PRE-FLIGHT CHECK</b><button class="x" data-close>✕</button></div>
+  <div class="mb" id="goBody"></div>
+  <div class="mf" id="goFoot"></div>
+</div></div>
+<div id="countdown"><span id="cdNum">3</span><small id="cdSub">ARMING ALL SYSTEMS</small></div>
+
+<!-- ================= SETUP WIZARD ================= -->
+<div class="wiz" id="wiz">
+  <div class="wizbox">
+    <div class="wizhead">
+      <div class="brand2"><b>UFO DAP</b><span>SETUP WIZARD</span></div>
+      <div class="wizsteps" id="wizSteps"></div>
+      <button class="x" id="wizClose" title="Close the wizard">✕</button>
+    </div>
+    <div class="wizbody" id="wizBody"></div>
+    <div class="wizfoot">
+      <button class="btn big" id="wizBack">◀ BACK</button>
+      <div class="dim mono" id="wizMsg"></div>
+      <button class="btn big primary" id="wizNext">NEXT ▶</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+<script src="/static/wizard.js"></script>
+</body>
+</html>

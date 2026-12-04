@@ -1,0 +1,3 @@
+numpy>=1.26
+opencv-python>=4.8
+# optional: pyserial (serial sensor package), rtl-sdr tools on PATH (rtl_power) for live RF

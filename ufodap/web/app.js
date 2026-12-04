@@ -1,0 +1,636 @@
+"use strict";
+/* UFO DAP mission-control UI. Polls /api/state; video arrives as MJPEG per camera. */
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fx = (v, d = 1) => (v === null || v === undefined || isNaN(v)) ? "—" : Number(v).toFixed(d);
+const CAMCOL = ["#3cc8f5", "#b394ff", "#ffd166", "#06d6a0"];
+let S = null, view = "ops", camsBuilt = null, lastSweep = -1, mapHalfKm = 12, selEvent = null;
+const subEvents = new Set();
+let autoWizard = false;
+
+// ---------------------------------------------------------------- utils
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = "none", 2600);
+}
+async function api(cmd, body = {}) {
+  const r = await fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cmd, ...body }) });
+  const j = await r.json().catch(() => ({ ok: false, error: "bad response" }));
+  if (!j.ok) toast(j.error || "command failed");
+  return j;
+}
+function fit(c) {
+  const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
+  const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return [g, w, h];
+}
+const camColor = i => CAMCOL[i % CAMCOL.length];
+
+// ---------------------------------------------------------------- navigation
+function setView(v) {
+  view = v;
+  $$("nav button").forEach(b => b.classList.toggle("active", b.dataset.view === v));
+  $$(".view").forEach(s => s.classList.toggle("active", s.id === "v-" + v));
+  // Only pull live video while it is on screen.
+  $$(".cam img").forEach(img => { img.src = v === "ops" ? img.dataset.src : ""; });
+  if (v === "events") loadSubmissions();
+  if (v === "setup") loadSettings();
+  requestAnimationFrame(() => {
+    if (v === "ops") redrawWaterfall($("#wfMini"), 2);
+    if (v === "sensors") redrawWaterfall($("#rfWf"), 24);
+  });
+  render();
+}
+$$("nav button").forEach(b => b.onclick = () => setView(b.dataset.view));
+document.addEventListener("keydown", e => {
+  if (e.target.matches("input, textarea, select") || document.body.classList.contains("modal-open")) return;
+  const k = e.key.toLowerCase();
+  if ("1234".includes(k)) setView(["ops", "sensors", "events", "setup"][+k - 1]);
+  if (k === "r") api("record");
+  if (k === "m") mark();
+});
+
+// ---------------------------------------------------------------- cameras
+function buildCams(daus) {
+  const slot = $("#camSlots");
+  const solo = daus.length === 1;
+  $("#v-ops").classList.toggle("solo", solo);
+  slot.innerHTML = daus.slice(0, 2).map((d, i) => `
+    <div class="panel cam c${i + 1} ${solo ? "solo" : ""}" id="cam-${d.id}" style="grid-column:${solo ? "1 / 3" : i + 1};grid-row:1">
+      <div class="ph"><b>${esc(d.name)}</b><span>${esc(d.site_name)}</span>
+        <div class="r"><span class="mode" data-f="mode"></span><span class="dim" data-f="src"></span></div></div>
+      <div class="video"><img data-src="/stream/${d.id}.mjpg?fps=20&m=${S.mission_id}" alt="">
+        <div class="hint">CLICK TO DESIGNATE TARGET</div></div>
+      <div class="telem">
+        <div><small>AZIMUTH</small><span data-f="az"></span></div><div><small>ELEVATION</small><span data-f="el"></span></div>
+        <div><small>ZOOM</small><span data-f="zoom"></span></div><div><small>FOV H</small><span data-f="fov"></span></div>
+        <div><small>VIDEO</small><span data-f="fps"></span></div><div><small>DETECTOR</small><span data-f="det"></span></div>
+      </div>
+      <div class="ctrl">
+        <button class="btn" data-c="arm" title="Automatic detection and lock">AUTO-DETECT</button>
+        <button class="btn" data-c="follow" title="Move the camera to keep the target centred">FOLLOW</button>
+        <button class="btn" data-c="auto_zoom" title="Zoom in on a held target">AUTO-ZOOM</button>
+        <button class="btn" data-c="debug" title="Show the detector's difference image">DIFF</button>
+        <span class="sep"></span>
+        <button class="btn warn" data-c="release" title="Drop the current target">RELEASE</button>
+        ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>`}
+        <span class="sep"></span>
+        <div class="jog">
+          <span></span><button class="btn" data-j="0,1">▲</button><span></span>
+          <button class="btn" data-j="-1,0">◀</button><button class="btn" data-j="0,-1">▼</button><button class="btn" data-j="1,0">▶</button>
+        </div>
+        <button class="btn" data-z="-1" title="Zoom out">−</button><button class="btn" data-z="1" title="Zoom in">+</button>
+        <button class="btn" data-c="home" title="Return to home position">HOME</button>
+        <button class="btn" data-c="set_home" title="Save the current position as home">SET HOME</button>
+      </div>
+    </div>`).join("");
+  daus.slice(0, 2).forEach((d, i) => {
+    const el = $("#cam-" + d.id);
+    const img = $("img", el);
+    if (view === "ops") img.src = img.dataset.src;
+    img.onclick = ev => {
+      const r = img.getBoundingClientRect();
+      const [W, H] = d.proc_res;
+      const s = Math.min(r.width / W, r.height / H), ox = (r.width - W * s) / 2, oy = (r.height - H * s) / 2;
+      api("lock_at", { cam: d.id, x: (ev.clientX - r.left - ox) / s, y: (ev.clientY - r.top - oy) / s });
+    };
+    $$("[data-c]", el).forEach(b => b.onclick = () => {
+      const c = b.dataset.c;
+      if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
+      if (["arm", "follow", "auto_zoom", "debug"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
+      api(c, { cam: d.id });
+    });
+    const hold = (btn, payload) => {
+      let h = null;
+      const go = () => api("jog", { cam: d.id, hold: 0.35, ...payload });
+      btn.onpointerdown = e => { e.preventDefault(); go(); h = setInterval(go, 220); };
+      btn.onpointerup = btn.onpointerleave = () => { clearInterval(h); h = null; };
+    };
+    $$("[data-j]", el).forEach(b => { const [p, t] = b.dataset.j.split(",").map(Number); hold(b, { pan: p, tilt: t, speed: 0.25 }); });
+    $$("[data-z]", el).forEach(b => hold(b, { zoom: +b.dataset.z }));
+  });
+  camsBuilt = S.mission_id;
+}
+
+function updateCams() {
+  S.daus.slice(0, 2).forEach(d => {
+    const el = $("#cam-" + d.id); if (!el) return;
+    const p = d.pose, f = k => $(`[data-f="${k}"]`, el);
+    f("mode").textContent = d.mode; f("mode").className = "mode " + d.mode;
+    f("src").textContent = d.simulated ? "SIM" : (d.connected ? `${d.native_res[0]}×${d.native_res[1]}` : "NO SIGNAL");
+    f("az").textContent = fx(p.az, 2) + "°"; f("el").textContent = fx(p.el, 2) + "°";
+    f("zoom").textContent = fx(p.zoom, 1) + "×"; f("fov").textContent = fx(p.hfov, 1) + "°";
+    f("fps").textContent = `${fx(d.fps, 0)} fps`; f("det").textContent = `${d.candidates} / ${d.confirmed}`;
+    f("det").title = `candidates / confirmed · noise σ ${d.noise_sigma} · threshold ${d.threshold}`;
+    const set = (c, on) => $(`[data-c="${c}"]`, el).classList.toggle("on", on);
+    set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug);
+    $('[data-c="release"]', el).disabled = !d.lock;
+    const cue = $('[data-c="cue"]', el); if (cue) cue.disabled = !d.lock;
+  });
+}
+
+// ---------------------------------------------------------------- targets
+const RO = [["aircraft", "AIRCRAFT · ADS-B"], ["moon_sun", "MOON / SUN"], ["celestial", "STAR / PLANET"], ["bird", "BIRD"], ["satellite", "SATELLITE"]];
+function roTag(r) {
+  if (!r) return `<span class="tag dim">NO DATA</span>`;
+  return { CLEAR: `<span class="tag green">✓ RULED OUT</span>`, MATCH: `<span class="tag amber">● MATCH</span>`,
+    PROBABLE: `<span class="tag amber">◐ PROBABLE</span>`, UNKNOWN: `<span class="tag dim">? NO DATA</span>` }[r.result] || r.result;
+}
+function clsClass(c) { return c === "UNIDENTIFIED" ? "unid" : c.startsWith("AIRCRAFT") ? "known" : "other"; }
+function renderTargets() {
+  const html = S.daus.map((d, i) => {
+    const l = d.lock;
+    if (!l) return `<div class="tcard"><div class="th"><b style="color:${camColor(i)}">${esc(d.name)}</b>
+      <span class="dim mono">${d.armed ? "SEARCHING" : "STANDBY"} · ${d.candidates} candidates · ${d.confirmed} confirmed</span></div></div>`;
+    const ro = l.ruleouts || {};
+    return `<div class="tcard"><div class="th"><b style="color:${camColor(i)}">${esc(d.name)}</b><b>TGT-${String(l.id).padStart(3, "0")}</b>
+        <span class="dim mono">${l.source.toUpperCase()} · T+${fx(l.duration, 1)}s</span>
+        <span class="cls ${clsClass(l.classification)}">${esc(l.classification)}</span></div>
+      <div class="kv">
+        <div><small>AZIMUTH</small><span>${fx(l.az, 3)}°</span></div><div><small>ELEVATION</small><span>${fx(l.el, 3)}°</span></div>
+        <div><small>ANG. RATE</small><span>${fx(l.rate[2], 2)}°/s</span></div><div><small>SHARP TURNS</small><span style="color:${l.turns.length ? "var(--red)" : ""}">${l.turns.length}</span></div>
+      </div>
+      <div class="ro">${RO.map(([k, n]) => `<span class="k">${n}</span>${roTag(ro[k])}<span class="d" title="${esc(ro[k]?.detail)}">${esc(ro[k]?.detail || "")}</span>`).join("")}</div>
+    </div>`;
+  }).join("");
+  $("#targets").innerHTML = html;
+}
+
+// ---------------------------------------------------------------- triangulation
+function renderTri() {
+  const t = S.tri, live = t && t.fresh;
+  const ids = Object.keys(S.sites);
+  const cell = (label, val, unit, cls = "") => `<div class="big ${cls}"><small>${label}</small><span>${val}</span><em>${unit}</em></div>`;
+  if (S.mode === "single" || S.daus.length < 2) {
+    $("#triSub").textContent = "SINGLE-CAMERA MODE";
+    const l = S.daus[0]?.lock;
+    $("#tri").innerHTML = cell("TARGET AZIMUTH", l ? fx(l.az, 2) : "—", "°", "mag") + cell("TARGET ELEVATION", l ? fx(l.el, 2) : "—", "°")
+      + cell("ANGULAR RATE", l ? fx(l.rate[2], 2) : "—", "°/s")
+      + `<div class="big" style="grid-column:1/4"><small>TRIANGULATION OFF</small><span style="font-size:12.5px;font-family:var(--ui);color:var(--dim)">
+         One camera gives direction only. Range, altitude and speed need a second camera at another site — run the setup wizard and pick two-site mode.</span></div>`;
+    $("#triQ").innerHTML = `<span class="tag dim">BEARING ONLY</span>`; return;
+  }
+  $("#triSub").textContent = "2-SITE FIX";
+  if (!t) {
+    $("#tri").innerHTML = cell("ALTITUDE AGL", "—", "m", "mag") + cell(`RANGE ${ids[0]}`, "—", "km") + cell(`RANGE ${ids[1] || "B"}`, "—", "km")
+      + cell("SPEED", "—", "m/s") + cell("MISS DISTANCE", "—", "m") + cell("CONVERGENCE", "—", "°");
+    $("#triQ").innerHTML = `<span class="tag dim">AWAITING 2-SITE LOCK</span>`; return;
+  }
+  const rk = Object.keys(t.range_m);
+  $("#tri").innerHTML =
+    cell("ALTITUDE AGL", fx(t.alt_agl_m, 0), `m · ${fx(t.alt_agl_m * 3.28084, 0)} ft`, "mag")
+    + cell(`RANGE ${rk[0]}`, fx(t.range_m[rk[0]] / 1000, 2), "km") + cell(`RANGE ${rk[1]}`, fx(t.range_m[rk[1]] / 1000, 2), "km")
+    + cell("SPEED", fx(t.speed_mps, 0), `m/s · ${fx(t.speed_mps * 1.94384, 0)} kt`)
+    + cell("MISS DISTANCE", fx(t.miss_m, 1), "m") + cell("CONVERGENCE", fx(t.convergence_deg, 1), "°")
+    + `<div class="big" style="grid-column:1/4"><small>POSITION · BASELINE ${fx(t.baseline_m / 1000, 2)} km · ${t.targets.join(" ⇄ ")}</small>
+       <span style="font-size:14px">${fx(t.lat, 5)}, ${fx(t.lon, 5)} · ${fx(t.alt_msl_m, 0)} m MSL</span></div>`;
+  const q = { GOOD: "green", FAIR: "amber", POOR: "red" }[t.quality];
+  $("#triQ").innerHTML = live ? `<span class="tag ${q}">${t.quality} FIX</span>` : `<span class="tag dim">LAST FIX ${fx(t.age_s, 0)}s AGO</span>`;
+}
+
+// ---------------------------------------------------------------- tactical map
+function renderMap() {
+  const c = $("#map"); const [g, W, H] = fit(c);
+  g.fillStyle = "#050b11"; g.fillRect(0, 0, W, H);
+  const siteEntries = Object.entries(S.sites).filter(([id]) => S.mode !== "single" || S.daus.some(d => d.site === id));
+  const sites = siteEntries.map(([, s]) => s);
+  const cx0 = sites.reduce((a, s) => a + s.enu[0], 0) / sites.length, cy0 = sites.reduce((a, s) => a + s.enu[1], 0) / sites.length;
+  const sc = Math.min(W, H) / 2 / (mapHalfKm * 1000);
+  const P = (e, n) => [W / 2 + (e - cx0) * sc, H / 2 - (n - cy0) * sc];
+  // grid + rings
+  g.strokeStyle = "#0e1f2c"; g.lineWidth = 1;
+  const step = mapHalfKm > 30 ? 10000 : mapHalfKm > 12 ? 5000 : mapHalfKm > 5 ? 2000 : 1000;
+  for (let x = Math.floor((cx0 - mapHalfKm * 1500) / step) * step; x < cx0 + mapHalfKm * 1500; x += step) { const [px] = P(x, 0); g.beginPath(); g.moveTo(px, 0); g.lineTo(px, H); g.stroke(); }
+  for (let y = Math.floor((cy0 - mapHalfKm * 1500) / step) * step; y < cy0 + mapHalfKm * 1500; y += step) { const [, py] = P(0, y); g.beginPath(); g.moveTo(0, py); g.lineTo(W, py); g.stroke(); }
+  g.strokeStyle = "#173247"; g.fillStyle = "#3c5366"; g.font = "10px Consolas";
+  for (let k = 1; k <= 4; k++) { const r = mapHalfKm * 1000 * k / 4 * sc; g.beginPath(); g.arc(W / 2, H / 2, r, 0, 7); g.stroke(); g.fillText(`${fx(mapHalfKm * k / 4, 0)} km`, W / 2 + 3, H / 2 - r + 11); }
+  // sweep (cosmetic)
+  const a = (performance.now() / 4000) % 1 * Math.PI * 2;
+  const grd = g.createConicGradient(a - Math.PI / 2, W / 2, H / 2);
+  grd.addColorStop(0, "rgba(60,200,245,0.16)"); grd.addColorStop(0.12, "rgba(60,200,245,0)"); grd.addColorStop(1, "rgba(60,200,245,0)");
+  g.save(); g.scale(1, 1); g.fillStyle = grd; g.beginPath(); g.arc(W / 2, H / 2, Math.max(W, H), 0, 7); g.fill(); g.restore();
+  // camera wedges & bearings
+  S.daus.forEach((d, i) => {
+    const s = S.sites[d.site]; const [sx, sy] = P(s.enu[0], s.enu[1]); const col = camColor(i);
+    const R = mapHalfKm * 2000 * sc, az = d.pose.az * Math.PI / 180, hf = d.pose.hfov * Math.PI / 360;
+    g.fillStyle = col + "14"; g.strokeStyle = col + "66"; g.beginPath(); g.moveTo(sx, sy);
+    g.arc(sx, sy, R, az - hf - Math.PI / 2, az + hf - Math.PI / 2); g.closePath(); g.fill(); g.stroke();
+    if (d.lock) {
+      const la = d.lock.az * Math.PI / 180; g.strokeStyle = col; g.lineWidth = 1.6; g.setLineDash([6, 4]);
+      g.beginPath(); g.moveTo(sx, sy); g.lineTo(sx + Math.sin(la) * R, sy - Math.cos(la) * R); g.stroke(); g.setLineDash([]); g.lineWidth = 1;
+    }
+  });
+  // aircraft
+  g.font = "10px Consolas";
+  S.aircraft.forEach(ac => {
+    g.strokeStyle = "rgba(61,220,132,.35)"; g.beginPath();
+    ac.trail.forEach(([e, n], k) => { const [x, y] = P(e, n); k ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+    const [x, y] = P(ac.e, ac.n); const t = ac.track * Math.PI / 180;
+    g.save(); g.translate(x, y); g.rotate(t); g.fillStyle = "#3ddc84";
+    g.beginPath(); g.moveTo(0, -7); g.lineTo(5, 6); g.lineTo(0, 3); g.lineTo(-5, 6); g.closePath(); g.fill(); g.restore();
+    g.fillStyle = "#3ddc84"; g.fillText(ac.flight, x + 8, y - 2);
+    g.fillStyle = "#2a8c57"; g.fillText(`FL${String(Math.round(ac.alt_ft / 100)).padStart(3, "0")} ${Math.round(ac.gs_kt)}kt`, x + 8, y + 9);
+  });
+  // triangulated target
+  if (S.tri) {
+    const t = S.tri; g.strokeStyle = "rgba(224,108,255,.6)"; g.lineWidth = 1.5; g.beginPath();
+    (t.trail || []).forEach(([e, n], k) => { const [x, y] = P(e, n); k ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke(); g.lineWidth = 1;
+    const [x, y] = P(t.enu[0], t.enu[1]); const pulse = 6 + 4 * Math.sin(performance.now() / 200);
+    g.strokeStyle = "#e06cff"; g.beginPath(); g.arc(x, y, pulse, 0, 7); g.stroke();
+    g.fillStyle = "#e06cff"; g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill();
+    g.font = "bold 11px Consolas"; g.fillText(`TGT ${fx(t.alt_agl_m, 0)}m AGL`, x + 10, y - 6);
+    g.font = "10px Consolas"; g.fillText(`${fx(t.speed_mps, 0)} m/s ${t.fresh ? "" : "(last)"}`, x + 10, y + 6);
+  }
+  // sites
+  siteEntries.forEach(([id, s]) => {
+    const [x, y] = P(s.enu[0], s.enu[1]); const i = S.daus.findIndex(d => d.site === id);
+    g.fillStyle = i >= 0 ? camColor(i) : "#d3e4ef"; g.fillRect(x - 4, y - 4, 8, 8);
+    g.font = "bold 10px Bahnschrift"; g.fillText(s.name, x + 7, y + 13);
+  });
+  // north + scale
+  g.fillStyle = "#6d879b"; g.font = "bold 11px Bahnschrift"; g.fillText("N", W - 18, 18);
+  g.strokeStyle = "#6d879b"; g.beginPath(); g.moveTo(W - 14, 34); g.lineTo(W - 14, 22); g.stroke();
+}
+$("#mapZoomIn").onclick = () => { mapHalfKm = Math.max(2, mapHalfKm / 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, 0) + " km"; };
+$("#mapZoomOut").onclick = () => { mapHalfKm = Math.min(80, mapHalfKm * 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, 0) + " km"; };
+$("#mapRange").textContent = mapHalfKm * 2 + " km";
+
+// ---------------------------------------------------------------- sky dome
+function renderSky(c, compact) {
+  const [g, W, H] = fit(c);
+  g.fillStyle = "#050b11"; g.fillRect(0, 0, W, H);
+  const R = Math.min(W, H) / 2 - (compact ? 14 : 22), cx = W / 2, cy = H / 2;
+  const P = (az, el) => { const r = R * (90 - Math.max(-5, el)) / 90, a = az * Math.PI / 180; return [cx + r * Math.sin(a), cy - r * Math.cos(a)]; };
+  g.strokeStyle = "#15293a";
+  [0, 30, 60].forEach(e => { g.beginPath(); g.arc(cx, cy, R * (90 - e) / 90, 0, 7); g.stroke(); });
+  for (let a = 0; a < 360; a += 30) { const [x, y] = P(a, 0); g.beginPath(); g.moveTo(cx, cy); g.lineTo(x, y); g.stroke(); }
+  g.fillStyle = "#6d879b"; g.font = "bold 11px Bahnschrift"; g.textAlign = "center";
+  [["N", 0], ["E", 90], ["S", 180], ["W", 270]].forEach(([n, a]) => { const [x, y] = P(a, compact ? -9 : -12); g.fillText(n, x, y + 4); });
+  g.font = "9px Consolas"; g.fillStyle = "#3c5366"; [30, 60].forEach(e => g.fillText(e + "°", cx + 2, cy - R * (90 - e) / 90 + 10));
+  g.textAlign = "left";
+  const sun = S.sky.sun, moon = S.sky.moon;
+  if (compact) g.font = "9px Consolas";
+  if (sun.el > -5) { const [x, y] = P(sun.az, sun.el); g.fillStyle = "#ffd166"; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.fillText("SUN", x + 9, y + 3); }
+  if (moon.el > -5) { const [x, y] = P(moon.az, moon.el); g.fillStyle = "#cfd8dc"; g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill(); g.fillText(`MOON ${fx(moon.illum * 100, 0)}%`, x + 9, y + 3); }
+  S.aircraft.forEach(ac => {
+    const s = ac.sites.A; if (!s || s.el < -2) return;
+    const [x, y] = P(s.az, s.el); g.fillStyle = "#3ddc84"; g.fillRect(x - 2.5, y - 2.5, 5, 5); g.fillText(ac.flight, x + 6, y + 3);
+  });
+  S.daus.forEach((d, i) => {
+    const col = camColor(i), p = d.pose, [x, y] = P(p.az, p.el), r = Math.max(4, R * p.hfov / 2 / 90);
+    g.strokeStyle = col; g.lineWidth = 1.5; g.strokeRect(x - r, y - r * 0.56, 2 * r, 1.12 * r); g.lineWidth = 1;
+    g.fillStyle = col; g.fillText(`${d.name}${d.site !== "A" ? " (site " + d.site + ")" : ""}`, x - r, y - r * 0.56 - 4);
+    if (d.lock) {
+      g.strokeStyle = "#ff4d5e"; g.beginPath(); d.lock.track.forEach(([a, e], k) => { const [px, py] = P(a, e); k ? g.lineTo(px, py) : g.moveTo(px, py); }); g.stroke();
+      const [tx, ty] = P(d.lock.az, d.lock.el); g.fillStyle = "#ff4d5e"; g.beginPath(); g.arc(tx, ty, 4, 0, 7); g.fill();
+    }
+  });
+  if (!compact) $("#skySub").textContent = `SUN ${fx(sun.el, 0)}° · MOON ${fx(moon.el, 0)}°`;
+}
+
+// ---------------------------------------------------------------- RF
+const DBMIN = -110, DBMAX = -30;
+function wfColor(v) {
+  const t = Math.max(0, Math.min(1, (v - DBMIN) / (DBMAX - 10 - DBMIN)));
+  const stops = [[4, 8, 20], [10, 40, 110], [20, 150, 200], [240, 220, 60], [255, 80, 40]];
+  const p = t * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(p)), f = p - k;
+  return stops[k].map((c, j) => Math.round(c + (stops[k + 1][j] - c) * f));
+}
+function drawSpectrum(c, rf, compact) {
+  const [g, W, H] = fit(c); const pad = compact ? 2 : 24, top = compact ? 2 : 18;
+  g.fillStyle = "#040a0f"; g.fillRect(0, 0, W, H);
+  const n = rf.row.length; if (!n) return;
+  const X = i => pad + (W - pad - 4) * i / (n - 1), Y = v => top + (H - top - (compact ? 2 : 16)) * (1 - (v - DBMIN) / (DBMAX - DBMIN));
+  const F = f => pad + (W - pad - 4) * (f - rf.f_start) / (rf.f_stop - rf.f_start);
+  if (!compact) {
+    g.font = "9px Consolas";
+    rf.bands.forEach(([lo, hi, name], k) => {
+      g.fillStyle = k % 2 ? "rgba(60,200,245,.05)" : "rgba(179,148,255,.05)"; g.fillRect(F(lo), top, F(hi) - F(lo), H - top - 16);
+      g.fillStyle = "#3c5366"; if (F(hi) - F(lo) > 30) g.fillText(name, F(lo) + 2, top + 9);
+    });
+    g.strokeStyle = "#0f2130"; g.fillStyle = "#3c5366";
+    for (let v = DBMIN; v <= DBMAX; v += 10) { g.beginPath(); g.moveTo(pad, Y(v)); g.lineTo(W, Y(v)); g.stroke(); g.fillText(v, 0, Y(v) + 3); }
+    for (let f = Math.ceil(rf.f_start / 100) * 100; f < rf.f_stop; f += 100) g.fillText(f, F(f) - 8, H - 4);
+  }
+  if (rf.threshold.length) {
+    g.strokeStyle = "rgba(255,176,32,.5)"; g.setLineDash([4, 3]); g.beginPath();
+    rf.threshold.forEach((v, i) => { const y = Y(v); i ? g.lineTo(X(i), y) : g.moveTo(X(i), y); }); g.stroke(); g.setLineDash([]);
+  }
+  g.beginPath(); rf.row.forEach((v, i) => i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v)));
+  g.strokeStyle = "#3cc8f5"; g.lineWidth = 1.5; g.stroke(); g.lineWidth = 1;
+  g.lineTo(X(n - 1), H); g.lineTo(X(0), H); g.closePath(); g.fillStyle = "rgba(60,200,245,.10)"; g.fill();
+  if (rf.active) { const x = F(rf.active.f_mhz); g.strokeStyle = "#ff4d5e"; g.beginPath(); g.moveTo(x, top); g.lineTo(x, H); g.stroke();
+    if (!compact) { g.fillStyle = "#ff4d5e"; g.font = "bold 10px Consolas"; g.fillText(`ANOMALY ${rf.active.f_mhz} MHz +${rf.active.excess_db} dB`, Math.min(x + 4, W - 200), top + 22); } }
+  if (c._hover !== undefined && !compact) {
+    const i = Math.round((c._hover - pad) / (W - pad - 4) * (n - 1));
+    if (i >= 0 && i < n) { const f = rf.f_start + (rf.f_stop - rf.f_start) * i / (n - 1);
+      g.strokeStyle = "rgba(255,255,255,.3)"; g.beginPath(); g.moveTo(X(i), top); g.lineTo(X(i), H - 16); g.stroke();
+      g.fillStyle = "#d3e4ef"; g.font = "11px Consolas"; g.fillText(`${fx(f, 1)} MHz  ${fx(rf.row[i], 1)} dBm`, Math.min(X(i) + 6, W - 170), Y(rf.row[i]) - 6); }
+  }
+}
+const rfRows = [];
+function redrawWaterfall(c, pad) {
+  c.width = 0;  // force a fresh canvas, then replay history oldest -> newest
+  rfRows.slice(-Math.ceil((c.clientHeight || 300) / 2)).forEach(r => pushWaterfall(c, r, pad));
+}
+function pushWaterfall(c, row, pad) {
+  const dpr = window.devicePixelRatio || 1, w = Math.round(c.clientWidth * dpr), h = Math.round(c.clientHeight * dpr);
+  if (!w || !h) return;
+  const g = c.getContext("2d");
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; g.fillStyle = "#040a0f"; g.fillRect(0, 0, w, h); }
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.drawImage(c, 0, 0, w, h - 2 * dpr, 0, 2 * dpr, w, h - 2 * dpr);
+  const x0 = pad * dpr, ww = w - x0 - 4 * dpr, img = g.createImageData(Math.max(1, Math.round(ww)), 1), n = row.length;
+  for (let x = 0; x < img.width; x++) { const [r, gg, b] = wfColor(row[Math.min(n - 1, Math.floor(x / img.width * n))]); img.data.set([r, gg, b, 255], x * 4); }
+  for (let k = 0; k < 2 * dpr; k++) g.putImageData(img, x0, k);
+}
+$("#rfSpec").onmousemove = e => { e.target._hover = e.offsetX; };
+$("#rfSpec").onmouseleave = e => { e.target._hover = undefined; };
+
+// ---------------------------------------------------------------- sensors
+function spark(c, vals, thr) {
+  const [g, W, H] = fit(c); g.clearRect(0, 0, W, H); if (vals.length < 2) return;
+  let lo = Math.min(...vals), hi = Math.max(...vals); if (hi - lo < 1e-6) { hi += 1; lo -= 1; }
+  g.strokeStyle = "#3cc8f5"; g.lineWidth = 1.5; g.beginPath();
+  vals.forEach((v, i) => { const x = W * i / (vals.length - 1), y = H - 2 - (H - 4) * (v - lo) / (hi - lo); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+}
+function renderSensors() {
+  const s = S.sensors; $("#sensStatus").textContent = s.status;
+  const box = $("#tiles");
+  if (!box.children.length) box.innerHTML = s.fields.map(([k, n, u]) => `<div class="tile" id="t-${k}"><small><span>${n}</span><span>${u}</span></small><span>—</span><canvas></canvas></div>`).join("");
+  const trig = s.active?.sensor;
+  s.fields.forEach(([k]) => {
+    const el = $("#t-" + k); if (!el) return; const v = s.latest[k];
+    el.children[1].textContent = v === undefined ? "—" : fx(v, Math.abs(v) < 10 ? 2 : 1);
+    el.classList.toggle("trig", trig === k); spark(el.children[2], s.series[k] || []);
+  });
+  const w = S.weather;
+  $("#wxLine").textContent = w.temp_c !== undefined ? `${w.status} · ${fx(w.temp_c, 1)}°C · WIND ${fx(w.wind_dir, 0)}°/${fx(w.wind_kt, 0)}kt · CLOUD ${fx(w.cloud_pct, 0)}% · VIS ${fx(w.visibility_km, 0)}km` : w.status;
+  $("#adsbStatus").textContent = `${S.adsb_status} · ${S.aircraft.length} AIRCRAFT`;
+  $("#acTable").innerHTML = S.aircraft.slice().sort((a, b) => (a.sites.A?.range_m || 0) - (b.sites.A?.range_m || 0)).map(a => {
+    const s = a.sites.A || {}; const hit = S.daus.some(d => d.lock?.classification === "AIRCRAFT " + a.flight);
+    return `<tr class="${hit ? "sel" : ""}"><td style="color:var(--green)">${esc(a.flight)}</td><td>${a.hex}</td><td>${Math.round(a.alt_ft).toLocaleString()}</td><td>${fx(a.gs_kt, 0)}</td>
+      <td>${fx(a.track, 0)}</td><td>${fx(s.az, 1)}</td><td>${fx(s.el, 1)}</td><td>${fx(s.range_m / 1000, 1)}</td></tr>`;
+  }).join("");
+  $("#rfStatus").textContent = `${S.rf.status} · ${fx(S.rf.f_start, 0)}–${fx(S.rf.f_stop, 0)} MHz · TRIGGER +${S.rf.trigger_db} dB`;
+  $("#rfPeak").textContent = `PEAK ${S.rf.peak.f_mhz} MHz ${S.rf.peak.dbm} dBm · SWEEP ${S.rf.sweeps}`;
+}
+
+// ---------------------------------------------------------------- header, log
+function renderHeader() {
+  const chip = (name, cls, val) => `<div class="chip ${cls}"><i></i>${name}${val ? " " + val : ""}</div>`;
+  let h = S.daus.map(d => chip(d.name, d.connected && d.fps > 3 ? "ok" : "bad", d.simulated ? "SIM" : d.ptz_kind)).join("");
+  h += chip("ADS-B", S.adsb_status.startsWith("no") ? "bad" : "ok", S.aircraft.length);
+  h += chip("SDR", S.rf.active ? "warn" : (S.rf.status === "off" ? "" : "ok"));
+  h += chip("MSDAU", S.sensors.active ? "warn" : (S.sensors.status === "off" ? "" : "ok"));
+  h += chip("WX", S.weather.status.includes("error") ? "bad" : "ok");
+  if (S.sim.active) h += chip("SIMULATION", "warn", S.sim.mode.toUpperCase());
+  if (!S.ffmpeg) h += chip("RECORDER", "bad", "NO FFMPEG");
+  $("#chips").innerHTML = h;
+  $("#rec").classList.toggle("on", S.recording);
+  if (S.event) $("#recText").textContent = `REC ${S.event.id} · ${fx(S.event.elapsed_s, 0)}s`;
+  // live / standby
+  document.body.classList.toggle("live", S.live);
+  $("#standbyPill").style.display = S.live ? "none" : "";
+  $("#liveBadge").classList.toggle("on", S.live);
+  const go = $("#goBtn");
+  go.classList.toggle("end", S.live);
+  go.textContent = S.live ? "■ END SESSION" : "▶ GO LIVE";
+  go.title = S.live ? "Stop the session: disarm detection and automatic recording" : "Arm detection, tracking and recording on every camera";
+  if (S.live && S.session) {
+    const s = S.session.elapsed_s, p = n => String(n).padStart(2, "0");
+    $("#liveTimer").textContent = `${p(Math.floor(s / 3600))}:${p(Math.floor(s / 60) % 60)}:${p(s % 60)}`;
+    $("#liveEv").textContent = `${S.session.events} EVENT${S.session.events === 1 ? "" : "S"}`;
+  }
+  const pj = S.project?.name ? `PROJECT · ${S.project.name.toUpperCase()}` : "OPTICAL TRACKING · MULTI-SENSOR ACQUISITION";
+  $("#projLine").textContent = pj + (S.mode === "single" ? " · SINGLE CAMERA" : " · TWO-SITE");
+}
+function tickClock() {
+  const d = new Date();
+  $("#utc").textContent = d.toISOString().slice(11, 19) + "Z";
+  $("#clockSub").textContent = d.toISOString().slice(0, 10) + " · LOCAL " + d.toLocaleTimeString([], { hour12: false });
+}
+setInterval(tickClock, 250);
+let logSig = "";
+function renderLog() {
+  const sig = S.log.length + (S.log.at(-1)?.t || 0); if (sig === logSig) return; logSig = sig;
+  const el = $("#log"), atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
+  el.innerHTML = S.log.map(l => `<div class="${l.level === "warn" ? "warn" : ""}"><span class="t">${l.utc.slice(11, 19)}</span> <span class="s">${esc(l.src)}</span> ${esc(l.msg)}</div>`).join("");
+  if (atBottom) el.scrollTop = el.scrollHeight;
+}
+function mark() { const t = prompt("Log note:", "Visual sighting by operator"); if (t) api("mark", { text: t }); }
+$("#markBtn").onclick = mark;
+
+// ---------------------------------------------------------------- events
+let evSig = "";
+function renderEvents() {
+  const sig = S.events.map(e => e.id).join() + [...subEvents].join(); if (sig === evSig) return; evSig = sig;
+  $("#evCount").textContent = `${S.events.length} EVENTS`;
+  const tagc = t => ({ UNID: "red", SHARPTURN: "red", TRI: "mag", ADSB: "green", SIM: "amber" }[t] || "dim");
+  $("#evList").innerHTML = S.events.slice().reverse().map(e => `
+    <div class="ev ${selEvent === e.id ? "sel" : ""}" data-id="${e.id}">
+      <div class="top"><span>${e.id}</span><label class="dim" onclick="event.stopPropagation()"><input type="checkbox" data-sub="${e.id}" ${subEvents.has(e.id) ? "checked" : ""}> SUBMIT</label></div>
+      <div class="dim mono" style="font-size:11px">${e.start_utc.replace("T", " ").slice(0, 19)}Z · ${fx(e.duration_s, 0)}s · ${e.targets.length} target(s)</div>
+      <div class="tags">${e.tags.map(t => `<span class="tag ${tagc(t)}">${t}</span>`).join("")}</div>
+    </div>`).join("") || `<div class="empty">No events recorded yet.</div>`;
+  $$("#evList .ev").forEach(el => el.onclick = () => openEvent(el.dataset.id));
+  $$("#evList [data-sub]").forEach(cb => cb.onchange = () => { cb.checked ? subEvents.add(cb.dataset.sub) : subEvents.delete(cb.dataset.sub); evSig = ""; renderEvents(); });
+  $("#sEvents").textContent = subEvents.size ? [...subEvents].join(", ") : "Tick SUBMIT on events in the library.";
+}
+async function openEvent(id) {
+  selEvent = id; evSig = ""; renderEvents();
+  const e = await (await fetch("/api/event/" + id)).json();
+  const ev = S.events.find(x => x.id === id); const base = "/data/" + ev.dir + "/";
+  $("#evTitle").textContent = e.id; $("#evTags").innerHTML = e.tags.map(t => `<span class="tag cyan">${t}</span>`).join("");
+  const vids = e.files.filter(f => f.endsWith(".mp4"));
+  const name = f => f.replace(".mp4", "").replace("_", " · ").toUpperCase();
+  const tri = e.triangulation;
+  $("#evDetail").innerHTML = `
+    <div class="player"><video id="evVideo" controls autoplay muted src="${vids[0] ? base + vids[0] : ""}"></video></div>
+    <div class="tabs">${vids.map((f, i) => `<button class="btn ${i ? "" : "on"}" data-v="${f}">${name(f)}</button>`).join("")}</div>
+    <div class="kv" style="grid-template-columns:repeat(4,1fr);padding:0 0 8px">
+      <div><small>START</small><span>${e.start_utc.slice(11, 19)}Z</span></div><div><small>DURATION</small><span>${fx(e.duration_s, 1)}s</span></div>
+      <div><small>PRE-TRIGGER</small><span>${e.pre_s}s</span></div><div><small>SOURCE</small><span>${e.simulated ? "SIMULATED" : "LIVE"}</span></div>
+      <div><small>TRI FIXES</small><span>${tri ? tri.fixes : "—"}</span></div><div><small>ALT RANGE</small><span>${tri ? tri.alt_msl_m.join("–") + " m" : "—"}</span></div>
+      <div><small>MAX SPEED</small><span>${tri ? tri.max_speed_mps + " m/s" : "—"}</span></div><div><small>MOON</small><span>${e.moon.el}° · ${Math.round(e.moon.illum * 100)}%</span></div>
+    </div>
+    <div class="dim" style="font-size:10px;letter-spacing:1.5px;margin:4px 0">TRIGGER</div><div class="mono" style="font-size:12px">${esc(e.reason)}</div>
+    <div class="dim" style="font-size:10px;letter-spacing:1.5px;margin:10px 0 4px">TARGETS</div>
+    <table><thead><tr><th>CAM</th><th>TGT</th><th>CLASSIFICATION</th><th>DUR</th><th>MAX RATE</th><th>TURNS</th><th>EL RANGE</th></tr></thead><tbody>
+    ${e.targets.map(t => `<tr><td>${t.camera}</td><td>${t.target_id}</td><td>${esc(t.classification)}</td><td>${t.duration_s}s</td><td>${t.max_rate_dps}°/s</td><td>${t.sharp_turns}</td><td>${t.min_el}–${t.max_el}°</td></tr>`).join("")}
+    </tbody></table>
+    <div class="dim" style="font-size:10px;letter-spacing:1.5px;margin:10px 0 4px">FILES (${e.files.length})</div>
+    <div class="files">${e.files.filter(f => !f.startsWith("frames/")).map(f => `<a href="${base + f}?dl=1">${f}</a>`).join("")}
+      <span class="dim mono" style="font-size:11px">+ ${e.files.filter(f => f.startsWith("frames/")).length} frame JPEGs in frames/</span></div>`;
+  $$("#evDetail [data-v]").forEach(b => b.onclick = () => { $("#evVideo").src = base + b.dataset.v; $$("#evDetail [data-v]").forEach(x => x.classList.toggle("on", x === b)); });
+}
+async function loadSubmissions() {
+  const list = await (await fetch("/api/submissions")).json();
+  $("#sList").innerHTML = list.map(s => `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+    <a href="/data/submissions/${s.zip}">${s.identifier}.zip</a><span class="dim mono" style="font-size:10px">${(s.size_bytes / 1e6).toFixed(1)} MB</span>
+    <button class="btn warn" data-w="${s.identifier}">WITHDRAW</button></div>`).join("") || `<span class="dim mono" style="font-size:11px">None yet.</span>`;
+  $$("#sList [data-w]").forEach(b => b.onclick = async () => {
+    if (!confirm("Delete package " + b.dataset.w + "?")) return;
+    await fetch("/api/submission/withdraw", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ identifier: b.dataset.w }) });
+    loadSubmissions();
+  });
+}
+$("#sBuild").onclick = async () => {
+  if (!$("#sContrib").value.trim()) return toast("Enter the contributor surname first");
+  if (!subEvents.size) return toast("Tick SUBMIT on at least one event");
+  toast("Building package…");
+  const r = await (await fetch("/api/submission", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+    contributor: $("#sContrib").value, sensor_locations: $("#sLoc").value, sensor_types: $("#sTypes").value,
+    narrative: $("#sNarr").value, start_s: $("#sStart").value, stop_s: $("#sStop").value, events: [...subEvents] }) })).json();
+  toast(r.ok ? `Package ${r.identifier} ready` : r.error); loadSubmissions();
+};
+
+// ---------------------------------------------------------------- setup
+const SETTINGS = [
+  ["A", "DETECTION"], ["detect.k_sigma", "Sensitivity (σ)", "Lower finds fainter objects, more false alarms"],
+  ["detect.min_threshold", "Minimum contrast", "Grey levels above background"], ["detect.min_area", "Minimum size (px)"],
+  ["detect.max_area", "Maximum size (px)"], ["detect.bg_alpha", "Background learning rate", "How fast static scenery is absorbed"],
+  ["A", "TRACK QUALIFICATION"], ["track.confirm_hits", "Frames to confirm", "A track must persist this long before lock"],
+  ["track.min_travel_px", "Minimum travel (px)", "Rejects flicker at a fixed point"], ["track.lock_max_misses", "Coast frames before lost"],
+  ["track.sharp_turn_deg", "Sharp-turn threshold (°)"],
+  ["B", "PTZ FOLLOW"], ["follow.kp", "Gain (1/s)", "How hard the camera corrects position error"], ["follow.kff", "Feed-forward", "Lead the target by its own motion"],
+  ["follow.auto_zoom_max", "Auto-zoom limit (×)"], ["follow.return_home_s", "Return home after (s)"],
+  ["follow.release_identified_s", "Release known aircraft after (s)", "0 keeps following"], ["follow.auto_cue", "Auto-cue second site", "Hand unidentified targets to the other camera"],
+  ["B", "RECORDING"], ["record.pre_s", "Pre-trigger (s)"], ["record.post_s", "Post-trigger (s)"], ["record.max_s", "Max event length (s)"],
+  ["record.frame_interval", "Save a JPEG every N frames"],
+  ["B", "SENSORS"], ["adsb.match_deg", "ADS-B match radius (°)"], ["rf.trigger_db", "RF trigger (dB over baseline)"],
+  ["rf.trigger_records", "RF anomaly starts recording"], ["sensors.trigger_records", "Sensor anomaly starts recording"],
+];
+async function loadSettings() {
+  const cfg = await (await fetch("/api/config")).json();
+  const get = p => p.split(".").reduce((o, k) => o?.[k], cfg);
+  const html = { A: "", B: "" }; let col = "A";
+  SETTINGS.forEach(([p, label, help]) => {
+    if (p.length === 1) { col = p; html[col] += `<h4>${label}</h4>`; return; }
+    const v = get(p);
+    html[col] += `<div class="setting"><div>${label}${help ? `<small>${help}</small>` : ""}</div>${typeof v === "boolean"
+      ? `<input type="checkbox" data-p="${p}" ${v ? "checked" : ""}>` : `<input type="number" step="any" data-p="${p}" value="${v}">`}</div>`;
+  });
+  $("#setA").innerHTML = html.A; $("#setB").innerHTML = html.B;
+  $$("#v-setup [data-p]").forEach(inp => inp.onchange = async () => {
+    const r = await (await fetch("/api/config", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: inp.dataset.p, value: inp.type === "checkbox" ? inp.checked : inp.value }) })).json();
+    toast(r.ok ? `Saved ${inp.dataset.p} = ${r.value}` : r.error);
+  });
+  const pj = cfg.system.project || {}, single = cfg.system.mode === "single";
+  const camsUsed = single ? cfg.cameras.slice(0, 1) : cfg.cameras.slice(0, 2);
+  const cams = camsUsed.map((c, i) => {
+    const d = S?.daus.find(x => x.id === c.id), s = cfg.sites[c.site] || {};
+    return `<div class="tcard"><div class="th"><b style="color:${camColor(i)}">${esc(c.name)}</b>
+      <span class="dim mono">${c.source === "sim" ? "SIMULATOR" : esc(c.rtsp.host)} · ${esc(d?.ptz_kind || "")} PTZ</span>
+      <span class="tag ${d?.connected ? "green" : "red"}" style="margin-left:auto">${d?.connected ? "ONLINE" : "OFFLINE"}</span></div>
+      <div class="kv" style="grid-template-columns:1fr 1fr"><div><small>SITE ${esc(c.site)} · ${esc(s.name)}</small><span>${fx(s.lat, 5)}, ${fx(s.lon, 5)}</span></div>
+      <div><small>ALTITUDE · NORTH OFFSET</small><span>${fx(s.alt_m, 0)} m · ${fx(c.ptz.north_offset_deg, 2)}°</span></div></div></div>`;
+  }).join("");
+  $("#setC").innerHTML = `<div class="tcard"><div class="th"><b>${esc(pj.name || "Untitled Project")}</b>
+      <span class="tag ${single ? "amber" : "mag"}" style="margin-left:auto">${single ? "SINGLE CAMERA" : "TWO-SITE TRIANGULATION"}</span></div>
+      <div class="kv" style="grid-template-columns:1fr 1fr"><div><small>OPERATOR</small><span>${esc(pj.operator || "—")}</span></div>
+      <div><small>LOCATION</small><span>${esc(pj.location || "—")}</span></div></div></div>
+    ${cams}
+    <button class="btn big primary" id="runWiz" style="width:100%;margin:4px 0 2px">RUN SETUP WIZARD</button>
+    <div class="dim" style="font-size:11px">Cameras, GPS, project, mode and sensors are all set in the wizard. Changes apply without restarting.</div>
+    ${S?.sim.active ? `<h4>SIMULATION DIRECTOR</h4><div class="director">
+      <button class="btn big" data-s="anomaly">SPAWN ANOMALY</button><button class="btn big" data-s="aircraft">SPAWN AIRCRAFT</button>
+      <button class="btn big" data-s="bird">SPAWN BIRD</button><button class="btn big" data-s="satellite">SPAWN SATELLITE</button>
+      <button class="btn big" id="dRf">RF BURST</button><button class="btn big" id="dMag">MAGNETIC DISTURBANCE</button>
+      <button class="btn big" id="dMode">TOGGLE DAY / NIGHT</button><button class="btn big" id="dRec">MANUAL RECORD (R)</button></div>` : ""}`;
+  $("#runWiz").onclick = () => openWizard();
+  $$("#setC [data-s]").forEach(b => b.onclick = () => api("sim_spawn", { kind: b.dataset.s }).then(() => toast("Spawned " + b.dataset.s)));
+  if ($("#dRf")) {
+    $("#dRf").onclick = () => api("rf_burst"); $("#dMag").onclick = () => api("sensor_disturb");
+    $("#dMode").onclick = () => api("sim_mode", { value: S.sim.mode === "night" ? "day" : "night" });
+    $("#dRec").onclick = () => api("record");
+  }
+}
+
+// ---------------------------------------------------------------- go live / end session
+function modal(on) { $("#goModal").classList.toggle("on", on); document.body.classList.toggle("modal-open", on || $("#wiz").classList.contains("on")); }
+$$("#goModal [data-close]").forEach(b => b.onclick = () => modal(false));
+$("#goBtn").onclick = () => S?.live ? confirmEnd() : preflight();
+
+async function preflight() {
+  $("#goTitle").textContent = "PRE-FLIGHT CHECK";
+  $("#goBody").innerHTML = `<div class="empty">Checking cameras, recorder and sensors…</div>`;
+  $("#goFoot").innerHTML = "";
+  modal(true);
+  const checks = await (await fetch("/api/preflight")).json();
+  const fails = checks.filter(c => c.ok === false).length, warns = checks.filter(c => c.ok === null).length;
+  const icon = ok => ok === true ? `<i class="ck ok">✓</i>` : ok === false ? `<i class="ck bad">✕</i>` : `<i class="ck warn">!</i>`;
+  $("#goBody").innerHTML = `
+    <div class="pfsum ${fails ? "bad" : warns ? "warn" : "ok"}">${fails ? `${fails} PROBLEM${fails > 1 ? "S" : ""} FOUND` : warns ? `READY · ${warns} NOTE${warns > 1 ? "S" : ""}` : "ALL SYSTEMS GO"}</div>
+    <div class="pflist">${checks.map(c => `<div class="pf">${icon(c.ok)}<b>${esc(c.name)}</b><span>${esc(c.detail)}</span></div>`).join("")}</div>
+    <div class="dim" style="font-size:12px;margin-top:12px">Going live arms automatic detection, tracking, follow and recording on
+      ${S.daus.length === 1 ? "the camera" : `all ${S.daus.length} cameras`}. Every detection is recorded to
+      <span class="mono">${esc(S.project?.name || "project")}</span> until you end the session.</div>`;
+  $("#goFoot").innerHTML = `<button class="btn big" data-close>CANCEL</button>
+    ${fails ? `<button class="btn big" id="pfRetry">RE-CHECK</button>` : ""}
+    <button class="gobtn ${fails ? "risky" : ""}" id="pfGo">${fails ? "GO LIVE ANYWAY" : "▶ GO LIVE"}</button>`;
+  $$("#goFoot [data-close]").forEach(b => b.onclick = () => modal(false));
+  if ($("#pfRetry")) $("#pfRetry").onclick = preflight;
+  $("#pfGo").onclick = () => { modal(false); countdown(); };
+}
+
+async function countdown() {
+  const cd = $("#countdown"), num = $("#cdNum"), sub = $("#cdSub");
+  cd.className = "on";
+  const steps = [["3", "ARMING DETECTORS"], ["2", "ARMING RECORDERS"], ["1", "SLAVING PTZ"]];
+  for (const [n, s] of steps) {
+    num.textContent = n; sub.textContent = s;
+    num.classList.remove("pop"); void num.offsetWidth; num.classList.add("pop");
+    await new Promise(r => setTimeout(r, 850));
+  }
+  const r = await api("go_live");
+  num.textContent = "LIVE"; sub.textContent = r.ok === false ? "FAILED" : "ALL SYSTEMS ARMED · RECORDING ON DETECTION";
+  cd.className = "on live";
+  setTimeout(() => cd.className = "", 1500);
+  setView("ops");
+}
+
+function confirmEnd() {
+  const s = S.session || {};
+  $("#goTitle").textContent = "END SESSION?";
+  $("#goBody").innerHTML = `<div class="pfsum warn">SESSION ${esc(s.id || "")}</div>
+    <div class="kv" style="grid-template-columns:repeat(3,1fr);padding:10px 0">
+      <div><small>DURATION</small><span>${$("#liveTimer").textContent}</span></div>
+      <div><small>EVENTS RECORDED</small><span>${s.events ?? 0}</span></div>
+      <div><small>RECORDING NOW</small><span>${S.recording ? "YES — will finish" : "NO"}</span></div></div>
+    <div class="dim" style="font-size:12px">Ending the session disarms detection and automatic recording. Anything recording now is
+      closed and saved. You can still record manually (R) and review events.</div>`;
+  $("#goFoot").innerHTML = `<button class="btn big" data-close>KEEP GOING</button><button class="btn big warn" id="endGo">■ END SESSION</button>`;
+  $$("#goFoot [data-close]").forEach(b => b.onclick = () => modal(false));
+  $("#endGo").onclick = async () => { modal(false); await api("standby"); toast("Session ended. Standing by."); };
+  modal(true);
+}
+
+// ---------------------------------------------------------------- main loop
+function render() {
+  if (!S) return;
+  renderHeader();
+  if (view === "ops") { updateCams(); renderTargets(); renderTri(); renderLog(); drawSpectrum($("#rfMini"), S.rf, true); renderSky($("#skyOps"), true); }
+  if (view === "sensors") { renderSensors(); drawSpectrum($("#rfSpec"), S.rf, false); renderSky($("#sky"), false); }
+  if (view === "events") renderEvents();
+  if (S.rf.sweeps !== lastSweep) {
+    lastSweep = S.rf.sweeps;
+    rfRows.push(S.rf.row); if (rfRows.length > 400) rfRows.shift();
+    if (view === "ops") pushWaterfall($("#wfMini"), S.rf.row, 2);
+    if (view === "sensors") pushWaterfall($("#rfWf"), S.rf.row, 24);
+  }
+}
+async function poll() {
+  try {
+    S = await (await fetch("/api/state")).json();
+    if (camsBuilt !== S.mission_id && S.daus.length) buildCams(S.daus);
+    if (!S.setup_done && !autoWizard) { autoWizard = true; openWizard(); }
+    render();
+  } catch (e) { $("#chips").innerHTML = `<div class="chip bad"><i></i>ENGINE OFFLINE — retrying</div>`; }
+  setTimeout(poll, 250);
+}
+function animate() { if (S && view === "ops") renderMap(); requestAnimationFrame(animate); }
+poll(); animate();

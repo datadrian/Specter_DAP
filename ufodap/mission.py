@@ -1,0 +1,669 @@
+"""Mission Control: owns the DAUs and sensors, fuses them and runs events.
+
+* triangulates a target seen by two DAUs at different sites
+* rules out known objects (ADS-B aircraft, moon/sun, slow celestial drift, birds)
+* raises triggers (qualified track, RF anomaly, sensor anomaly, operator) and
+  records every source into one event folder
+"""
+import datetime
+import glob
+import json
+import logging
+import math
+import os
+import threading
+import time
+from collections import deque
+
+import numpy as np
+
+from . import config as cfgmod
+from . import geo
+from .adsb import ADSBReceiver
+from .dau import DAU
+from .onvif import OnvifPTZ
+from .recorder import EventRecorder, RawSegmentBuffer, utc_iso
+from .rf import RFScanner
+from .sensors import EnvSensors, Weather, moon_azel, sun_azel
+from .sim import SimCameraSource, SimPTZ, SimWorld
+from .sources import RTSPSource, rtsp_url
+
+log = logging.getLogger("ufodap.mission")
+
+
+class Mission:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.data_dir = cfgmod.data_dir(cfg)
+        self.ffmpeg = cfgmod.find_ffmpeg(cfg)
+        sites = cfg["sites"]
+        a = sites["A"]
+        self.ref = (a["lat"], a["lon"], a["alt_m"])
+        self.sites_enu = {sid: geo.enu_from_ll(s["lat"], s["lon"], s["alt_m"], *self.ref) for sid, s in sites.items()}
+        cams = [c for c in cfg["cameras"] if c.get("enabled", True)]
+        self.mode = cfg["system"].get("mode", "dual")
+        if self.mode == "single":
+            cams = cams[:1]
+        self.project = cfg["system"].get("project", {})
+        self.live = False
+        self.session = None
+        need_world = any(c["source"] == "sim" for c in cams) or cfg["adsb"]["source"] == "sim"
+        self.world = SimWorld(cfg, self.sites_enu) if need_world else None
+        self.log_lines = deque(maxlen=400)
+        self.lock = threading.Lock()
+        self.aircraft_cache = []
+        self.hud_state = {}
+        self.recording = False
+        self.recorder = None
+        self.event_targets = {}
+        self.event_tracks = {}
+        self.event_triggers = []
+        self.last_trigger_t = 0.0
+        self.manual_record = False
+        self.events = self._load_events()
+        self.tri = None
+        self.tri_hist = deque(maxlen=900)
+        self.tri_smooth = None
+        self.raw_buffers = {}
+        self.started = time.time()
+        self.running = True
+        self.finalizers = []
+        self.last_cue = {}
+
+        self.adsb = ADSBReceiver(cfg, self.ref, self.sites_enu, self.world)
+        self.rf = RFScanner(cfg)
+        self.sensors = EnvSensors(cfg)
+        self.weather = Weather(cfg, a["lat"], a["lon"])
+        self.daus = []
+        W, H = cfg["processing"]["width"], cfg["processing"]["height"]
+        for c in cams:
+            sid = c["site"]
+            if c["source"] == "sim":
+                ptz = SimPTZ(c)
+                src = SimCameraSource(self.world, self.sites_enu[sid], ptz, W, H, cfg["sim"]["fps"], c["id"])
+            else:
+                src = RTSPSource(c, c["id"])
+                ptz = OnvifPTZ(c) if c["onvif"].get("enabled", True) else SimPTZ(c)
+                if self.ffmpeg and cfg["record"].get("raw_segments"):
+                    self.raw_buffers[c["id"]] = RawSegmentBuffer(
+                        self.ffmpeg, rtsp_url(c), os.path.join(self.data_dir, "buffer", c["id"]),
+                        keep_s=int(cfg["record"]["max_s"] + cfg["record"]["pre_s"] + 120))
+            self.daus.append(DAU(c, cfg, sid, sites[sid], self.sites_enu[sid], src, ptz, self))
+        self.thread = threading.Thread(target=self._loop, daemon=True, name="mission")
+        self.say("SYS", f"UFO DAP mission control online. {len(self.daus)} DAU(s), "
+                        f"ffmpeg {'OK' if self.ffmpeg else 'MISSING - recording disabled'}")
+
+    # ---------------------------------------------------------------- run
+    def start(self):
+        for th in [self.adsb, self.rf, self.sensors, self.weather, *self.raw_buffers.values()]:
+            th.start()
+        for d in self.daus:
+            d.source.start()
+            d.start()
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+        if self.recorder:
+            self._close_event(time.time())
+        for th in self.finalizers:
+            th.join(timeout=60)
+        for d in self.daus:
+            d.running = False
+            d.source.stop()
+            d.ptz.close()
+        for b in self.raw_buffers.values():
+            b.stop()
+        for th in (self.adsb, self.rf, self.sensors, self.weather):
+            th.running = False
+        self.thread.join(timeout=2)
+        for d in self.daus:
+            d.join(timeout=2)
+
+    # ---------------------------------------------------------------- live session
+    def go_live(self):
+        if self.live:
+            return
+        t = time.time()
+        self.live = True
+        self.session = {"id": "SES-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(
+            "%Y%m%d-%H%M%SZ"), "start": t, "events": 0}
+        for d in self.daus:
+            d.armed = True
+            d.follow = True
+        self.say("MC", f"=== GO LIVE === session {self.session['id']} - project "
+                       f"'{self.project.get('name', '')}' - detection armed, recording armed", "warn")
+
+    def standby(self):
+        if not self.live:
+            return
+        s = self.session
+        self.live = False
+        self.manual_record = False
+        for d in self.daus:
+            d.armed = False
+            if d.lock:
+                d.release(ignore=False, why="session ended")
+        dur = time.time() - s["start"] if s else 0
+        self.say("MC", f"=== SESSION ENDED === {s['id'] if s else ''} after {dur / 60:.1f} min, "
+                       f"{s['events'] if s else 0} event(s) recorded", "warn")
+        self.session = None
+
+    def preflight(self):
+        """Checks shown before going live. Each: name, ok (True/False/None=warning), detail."""
+        import shutil
+        out = []
+        add = lambda n, ok, d: out.append({"name": n, "ok": ok, "detail": d})
+        for d in self.daus:
+            add(f"{d.name} video", d.connected and d.proc_fps > 5,
+                f"{d.proc_fps:.0f} fps" + (" (simulator)" if d.simulated else "") if d.connected else "no video")
+            ok = bool(d.pose.get("ok", True))
+            add(f"{d.name} PTZ", ok, f"{getattr(d.ptz, 'kind', '')} " + ("responding" if ok else
+                                                                        getattr(d.ptz, "error", "no response")))
+            s = self.cfg["sites"][d.site_id]
+            placeholder = abs(s["lat"] - 36.2) < 0.05 and abs(s["lon"] + 115.38) < 0.05
+            add(f"{d.name} location", None if placeholder else True,
+                f"{s['lat']:.5f}, {s['lon']:.5f}, {s['alt_m']:.0f} m" + (" - placeholder, set in Setup" if placeholder else ""))
+        if self.mode == "dual" and len(self.daus) >= 2:
+            b = float(np.linalg.norm(self.sites_enu[self.daus[0].site_id] - self.sites_enu[self.daus[1].site_id]))
+            add("Triangulation baseline", b >= 300 if b >= 50 else False,
+                f"{b:.0f} m between sites" + ("" if b >= 300 else " - short; ranges will be coarse"))
+        add("Recorder (ffmpeg)", bool(self.ffmpeg), self.ffmpeg or "not found - video will not be saved")
+        free = shutil.disk_usage(self.data_dir).free / 1e9
+        add("Disk space", True if free > 20 else (None if free > 5 else False), f"{free:.0f} GB free")
+        add("ADS-B", None if self.adsb.status.startswith("no") else True, self.adsb.status)
+        add("RF monitor", True if self.rf.status != "off" else None, self.rf.status)
+        add("Sensor package", True if self.sensors.status != "off" else None, self.sensors.status)
+        return out
+
+    def align(self, cam_id, ref, az=None, el=None):
+        """Set north/level offsets so the camera's current pointing equals a known direction."""
+        d = self.dau(cam_id)
+        site = self.cfg["sites"][d.site_id]
+        t = time.time()
+        if ref == "moon":
+            az, el, _ = moon_azel(t, site["lat"], site["lon"])
+        elif ref == "sun":
+            az, el = sun_azel(t, site["lat"], site["lon"])
+        az, el = float(az), float(el)
+        p = d.cam["ptz"]
+        daz = geo.wrap180(az - d.pose["az"])
+        del_ = el - d.pose["el"]
+        if d.simulated:
+            return {"ok": False, "error": "alignment applies to real cameras (simulator is already aligned)"}
+        p["north_offset_deg"] = round((p["north_offset_deg"] + daz) % 360.0, 3)
+        p["tilt_offset"] = round(p["tilt_offset"] + del_, 3)
+        self.say(d.name, f"aligned to {ref.upper()} (az {az:.2f}, el {el:.2f}): north offset "
+                         f"{p['north_offset_deg']:.2f}, tilt offset {p['tilt_offset']:.2f}")
+        return {"ok": True, "north_offset_deg": p["north_offset_deg"], "tilt_offset": p["tilt_offset"],
+                "correction": [round(daz, 3), round(del_, 3)]}
+
+    def dau(self, cam_id):
+        for d in self.daus:
+            if d.id == cam_id:
+                return d
+        raise KeyError(cam_id)
+
+    def say(self, src, msg, level="info"):
+        t = time.time()
+        with self.lock:
+            self.log_lines.append({"t": t, "utc": utc_iso(t), "src": src, "msg": msg, "level": level})
+        if self.recorder:
+            self.recorder.add_log(t, f"[{src}] {msg}")
+        getattr(log, "warning" if level == "warn" else "info")("[%s] %s", src, msg)
+
+    # ---------------------------------------------------------------- DAU callbacks
+    def on_lock_start(self, dau, lk):
+        self.say(dau.name, f"TARGET ACQUIRED TGT-{lk.id:03d} ({lk.source}) at AZ {lk.az:.2f}")
+
+    def on_lock_end(self, dau, lk, why):
+        self.say(dau.name, f"TGT-{lk.id:03d} {why} after {lk.duration:.1f}s - {lk.classification}")
+
+    def on_frame(self, dau, ts, jpeg, raw, row, lk):
+        rec = self.recorder
+        if rec:
+            rec.on_frame(dau.id, ts, jpeg, raw, row)
+            if lk and lk.misses == 0 and lk.azel:
+                self.event_tracks.setdefault(dau.id, []).append(lk.azel[-1])
+                e = self.event_targets.setdefault(f"{dau.id}:{lk.id}", {
+                    "camera": dau.id, "target_id": lk.id, "first_utc": utc_iso(ts), "source": lk.source,
+                    "max_rate_dps": 0.0, "min_el": 90.0, "max_el": -90.0})
+                e.update({"last_utc": utc_iso(ts), "classification": lk.classification,
+                          "adsb_match": lk.match, "sharp_turns": len(lk.turns), "duration_s": round(lk.duration, 2),
+                          "ruleouts": getattr(lk, "ruleouts", {})})
+                e["max_rate_dps"] = round(max(e["max_rate_dps"], lk.rate[2]), 3)
+                e["min_el"], e["max_el"] = round(min(e["min_el"], lk.el), 3), round(max(e["max_el"], lk.el), 3)
+
+    def identify(self, dau, lk, t):
+        """Run the rule-out checks for a locked target and set its classification."""
+        lat, lon = self.cfg["sites"][dau.site_id]["lat"], self.cfg["sites"][dau.site_id]["lon"]
+        ro = {}
+        m = self.adsb.match(dau.site_id, lk.az, lk.el, t)
+        if m:
+            a, sep, rng = m
+            ro["aircraft"] = {"result": "MATCH", "detail": f"{a['flight']} {sep:.2f} deg, {rng / 1000:.1f} km, "
+                                                           f"{int(a['alt_ft']):,} ft"}
+            lk.match = {"flight": a["flight"], "hex": a["hex"], "sep_deg": round(sep, 3), "range_km": round(rng / 1000, 2),
+                        "alt_ft": a["alt_ft"]}
+        else:
+            n = len(self.aircraft_cache)
+            ro["aircraft"] = {"result": "CLEAR", "detail": f"no ADS-B within {self.cfg['adsb']['match_deg']} deg "
+                                                           f"({n} tracked)" if self.adsb.status != "off" else "ADS-B off"}
+            lk.match = None
+        tri = self.tri if self.tri and self.tri.get("fresh") else None
+        if tri and not m:
+            near = self.adsb.nearest_3d(np.array(tri["enu"]), 1500)
+            if near:
+                ro["aircraft"] = {"result": "MATCH", "detail": f"3D fix {near[1]:.0f} m from {near[0]['flight']}"}
+                lk.match = {"flight": near[0]["flight"], "hex": near[0]["hex"], "sep_m": round(near[1])}
+        maz, mel, _ = moon_azel(t, lat, lon)
+        saz, sel = sun_azel(t, lat, lon)
+        msep, ssep = geo.ang_sep(lk.az, lk.el, maz, mel), geo.ang_sep(lk.az, lk.el, saz, sel)
+        ro["moon_sun"] = {"result": "MATCH" if (msep < 1.5 and mel > 0) or (ssep < 2 and sel > 0) else "CLEAR",
+                          "detail": f"moon {msep:.1f} deg, sun {ssep:.1f} deg"}
+        # Stars, planets and fixed lights barely move: sidereal rate is ~0.004 deg/s.
+        # Judge on net drift over the last 30 s so a briefly hovering target isn't flagged.
+        net = None
+        if lk.azel and lk.azel[-1][0] - lk.azel[0][0] >= 30:
+            old = next(h for h in lk.azel if lk.azel[-1][0] - h[0] <= 30)
+            span = lk.azel[-1][0] - old[0]
+            net = geo.ang_sep(old[1], old[2], lk.az, lk.el) / max(span, 1e-3)
+        slow = net is not None and net < 0.012
+        ro["celestial"] = {"result": "MATCH" if slow else ("CLEAR" if net is not None or lk.rate[2] > 0.05
+                                                           else "UNKNOWN"),
+                           "detail": (f"30 s drift {net:.4f} deg/s" if net is not None else
+                                      f"rate {lk.rate[2]:.3f} deg/s") + (" (sidereal-like)" if slow else "")}
+        if tri:
+            bird = tri["range_m"][dau.site_id] < 400 and tri["speed_mps"] < 25
+            ro["bird"] = {"result": "PROBABLE" if bird else "CLEAR",
+                          "detail": f"range {tri['range_m'][dau.site_id]:.0f} m, {tri['speed_mps']:.0f} m/s"}
+            ro["satellite"] = {"result": "MATCH" if tri["alt_agl_m"] > 150000 else "CLEAR",
+                               "detail": f"altitude {tri['alt_agl_m'] / 1000:.1f} km"}
+        else:
+            ro["bird"] = {"result": "UNKNOWN", "detail": "needs second-site fix for range"}
+            ro["satellite"] = {"result": "UNKNOWN", "detail": "needs range (or TLE catalogue)"}
+        lk.ruleouts = ro
+        if lk.match:
+            cls = f"AIRCRAFT {lk.match['flight']}"
+        elif ro["moon_sun"]["result"] == "MATCH":
+            cls = "MOON/SUN"
+        elif ro["celestial"]["result"] == "MATCH":
+            cls = "CELESTIAL/STATIC"
+        elif ro["satellite"]["result"] == "MATCH":
+            cls = "SATELLITE"
+        elif ro["bird"]["result"] == "PROBABLE":
+            cls = "PROBABLE BIRD"
+        else:
+            cls = "UNIDENTIFIED"
+        if cls != lk.classification:
+            if lk.classification != "UNIDENTIFIED" or cls != "UNIDENTIFIED":
+                self.say(dau.name, f"TGT-{lk.id:03d} classified {cls}")
+            lk.classification = cls
+            lk.identified_since = t if cls != "UNIDENTIFIED" else None
+
+    # ---------------------------------------------------------------- fusion loop
+    def _loop(self):
+        last_air = 0.0
+        while self.running:
+            t = time.time()
+            try:
+                acs, trails = self.adsb.snapshot()
+                self.aircraft_cache = acs
+                self._triangulate(t)
+                self._auto_cue(t)
+                self._triggers(t)
+                if self.recorder and t - last_air >= 1.0:
+                    last_air = t
+                    for a in acs:
+                        s = a["sites"].get("A", {})
+                        self.recorder.air_rows.append([utc_iso(t), a["hex"], a["flight"], f"{a['lat']:.5f}",
+                                                       f"{a['lon']:.5f}", a["alt_ft"], a["gs_kt"], a["track"],
+                                                       a["squawk"], f"{s.get('az', 0):.3f}", f"{s.get('el', 0):.3f}",
+                                                       f"{s.get('range_m', 0) / 1000:.2f}"])
+            except Exception:
+                log.exception("mission loop")
+            time.sleep(0.1)
+
+    def _triangulate(self, t):
+        locked = [d for d in self.daus if d.lock and d.lock.misses < 3 and d.lock.azel and t - d.lock.t < 0.5]
+        fresh = False
+        if len(locked) >= 2:
+            d1, d2 = locked[0], locked[1]
+            if d1.site_id != d2.site_id:
+                l1, l2 = d1.lock, d2.lock
+                r = geo.triangulate(self.sites_enu[d1.site_id], geo.dir_from_azel(l1.az, l1.el),
+                                    self.sites_enu[d2.site_id], geo.dir_from_azel(l2.az, l2.el))
+                if r and r["convergence_deg"] > 1.0 and r["miss_m"] < max(150.0, 0.05 * r["range1_m"]):
+                    p = r["point"]
+                    self.tri_smooth = p if self.tri_smooth is None or \
+                        np.linalg.norm(p - self.tri_smooth) > 2000 else self.tri_smooth * 0.6 + p * 0.4
+                    self.tri_hist.append((t, self.tri_smooth.copy()))
+                    speed = 0.0
+                    pts = [h for h in self.tri_hist if t - h[0] < 1.5]
+                    if len(pts) >= 4 and pts[-1][0] - pts[0][0] > 0.3:
+                        tt = np.array([q[0] for q in pts]) - t
+                        P = np.array([q[1] for q in pts])
+                        v = np.polyfit(tt, P, 1)[0]
+                        speed = float(np.linalg.norm(v))
+                    lat, lon, alt = geo.ll_from_enu(self.tri_smooth, *self.ref)
+                    ground = self.ref[2]
+                    q = "GOOD" if r["miss_m"] < 40 and r["convergence_deg"] > 4 else (
+                        "FAIR" if r["miss_m"] < 120 else "POOR")
+                    self.tri = {
+                        "fresh": True, "t": t, "enu": [round(float(v), 1) for v in self.tri_smooth],
+                        "lat": lat, "lon": lon, "alt_msl_m": alt, "alt_agl_m": alt - ground,
+                        "range_m": {d1.site_id: r["range1_m"], d2.site_id: r["range2_m"]},
+                        "miss_m": r["miss_m"], "convergence_deg": r["convergence_deg"], "speed_mps": speed,
+                        "quality": q, "targets": [f"{d1.id}:TGT-{l1.id:03d}", f"{d2.id}:TGT-{l2.id:03d}"],
+                        "baseline_m": float(np.linalg.norm(self.sites_enu[d1.site_id] - self.sites_enu[d2.site_id])),
+                    }
+                    fresh = True
+                    if self.recorder:
+                        e, n, u = self.tri_smooth
+                        self.recorder.tri_rows.append([utc_iso(t), f"{t:.3f}", f"{e:.1f}", f"{n:.1f}", f"{u:.1f}",
+                                                       f"{lat:.6f}", f"{lon:.6f}", f"{alt:.1f}",
+                                                       f"{r['range1_m']:.1f}", f"{r['range2_m']:.1f}",
+                                                       f"{r['miss_m']:.1f}", f"{r['convergence_deg']:.2f}",
+                                                       f"{speed:.1f}", q])
+        if not fresh:
+            if self.tri:
+                self.tri["fresh"] = False
+                if t - self.tri["t"] > 5:
+                    self.tri_smooth = None
+        self.hud_state = {"tri": self.tri}
+
+    def _auto_cue(self, t):
+        """Hand an unidentified target to a DAU that is idle or busy with a known aircraft,
+        so a second site can get a fix for triangulation."""
+        if not self.cfg["follow"].get("auto_cue", True) or len(self.daus) < 2:
+            return
+        for src in self.daus:
+            lk = src.lock
+            if not lk or lk.classification != "UNIDENTIFIED" or lk.duration < 2 or lk.misses:
+                continue
+            for dst in self.daus:
+                if dst is src or dst.site_id == src.site_id or not dst.follow:
+                    continue
+                dl = dst.lock
+                busy = dl and (dl.classification == "UNIDENTIFIED" or dl.source == "manual")
+                if busy or t - self.last_cue.get(dst.id, 0) < 8:
+                    continue
+                self.last_cue[dst.id] = t
+                r = self._cue({"from": src.id, "to": dst.id})
+                if r.get("ok"):
+                    dst.cue_hint = (r["az"], r["el"], t + 8)
+
+    def _triggers(self, t):
+        reasons = []
+        for d in self.daus:
+            lk = d.lock
+            if lk and lk.hits > 5:
+                reasons.append(f"{d.name} track TGT-{lk.id:03d}")
+        rf = self.rf.active_trigger
+        if rf and self.cfg["rf"]["trigger_records"]:
+            reasons.append(f"RF {rf['f_mhz']} MHz +{rf['excess_db']} dB")
+        st = self.sensors.active_trigger
+        if st and self.cfg["sensors"]["trigger_records"]:
+            reasons.append(f"sensor {st['sensor']}")
+        if not self.live:
+            reasons = []  # standby: watch, but nothing records automatically
+        if self.manual_record:
+            reasons.append("operator")
+        for trig, kind in ((rf, "RF"), (st, "SENSOR")):
+            if trig and trig.get("t") and not trig.get("_logged"):
+                trig["_logged"] = True
+                if kind == "RF":
+                    self.say("RF", f"RF ANOMALY {trig['f_mhz']} MHz ({trig['band']}) +{trig['excess_db']} dB", "warn")
+                else:
+                    self.say("MSDAU", f"SENSOR ANOMALY {trig['sensor']} = {trig['value']} "
+                                      f"(baseline {trig['baseline']})", "warn")
+                if self.recorder:
+                    self.event_triggers.append({"utc": utc_iso(t), "kind": kind, **{k: v for k, v in trig.items()
+                                                                                   if not k.startswith("_")}})
+        if reasons:
+            self.last_trigger_t = t
+            if not self.recorder:
+                self._open_event(t, "; ".join(reasons))
+        if self.recorder:
+            rc = self.cfg["record"]
+            if (t - self.last_trigger_t > rc["post_s"] and not self.manual_record) or \
+                    t - self.recorder.t_start > rc["max_s"]:
+                self._close_event(t)
+
+    # ---------------------------------------------------------------- events
+    def _open_event(self, t, reason):
+        eid = "EVT-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+        sim = any(d.simulated for d in self.daus)
+        self.event_targets, self.event_tracks, self.event_triggers = {}, {}, []
+        self.tri_count0 = 0
+        rec = EventRecorder(self.cfg, self.data_dir, self.ffmpeg, eid, t, reason, sim, cfgmod.project_slug(self.cfg))
+        if self.session:
+            self.session["events"] += 1
+        for d in self.daus:
+            rec.add_camera(d.id, d.preroll())
+        self.recorder = rec
+        self.recording = True
+        self.say("MC", f"TRIGGER - recording {eid}: {reason}", "warn")
+
+    def _close_event(self, t):
+        rec = self.recorder
+        if not rec:
+            return
+        self.recorder = None
+        self.recording = False
+        turns = {}
+        for cam_id, hist in self.event_tracks.items():
+            tc = self.cfg["track"]
+            turns[cam_id] = geo.find_sharp_turns(hist, tc["sharp_turn_deg"], tc["sharp_turn_window_s"])
+        targets = list(self.event_targets.values())
+        tags = []
+        if any(turns.values()):
+            tags.append("SHARPTURN")
+        if len(rec.tri_rows) > 5:
+            tags.append("TRI")
+        if any((x.get("classification") or "").startswith("AIRCRAFT") for x in targets):
+            tags.append("ADSB")
+        if any(x.get("classification") == "UNIDENTIFIED" for x in targets):
+            tags.append("UNID")
+        if rec.simulated:
+            tags.append("SIM")
+        site = self.cfg["sites"]["A"]
+        maz, mel, ill = moon_azel(rec.t_start, site["lat"], site["lon"])
+        saz, sel = sun_azel(rec.t_start, site["lat"], site["lon"])
+        tri_summary = None
+        if rec.tri_rows:
+            alts = [float(r[7]) for r in rec.tri_rows]
+            rngs = [float(r[8]) for r in rec.tri_rows]
+            spd = [float(r[12]) for r in rec.tri_rows]
+            tri_summary = {"fixes": len(rec.tri_rows), "alt_msl_m": [round(min(alts)), round(max(alts))],
+                           "min_range_a_m": round(min(rngs)), "max_speed_mps": round(max(spd), 1)}
+        summary = {
+            "id": rec.id, "project": self.project.get("name", ""), "session": (self.session or {}).get("id"),
+            "mode": self.mode, "start_utc": utc_iso(rec.t_start), "end_utc": utc_iso(t),
+            "duration_s": round(t - rec.t_start, 2), "pre_s": self.cfg["record"]["pre_s"], "reason": rec.reason,
+            "simulated": rec.simulated, "tags": tags, "targets": targets,
+            "cameras": {d.id: {"name": d.name, "site": d.site_id, "model": d.model, "simulated": d.simulated,
+                               "frames": rec.frame_counts.get(d.id, 0), "turns": turns.get(d.id, [])}
+                        for d in self.daus},
+            "triangulation": tri_summary, "triggers": self.event_triggers,
+            "weather": dict(self.weather.current), "sun": {"az": round(saz, 2), "el": round(sel, 2)},
+            "moon": {"az": round(maz, 2), "el": round(mel, 2), "illum": round(ill, 2)},
+            "sites": self.cfg["sites"],
+        }
+        hist = {k: list(v) for k, v in self.event_tracks.items()}
+        self.finalizers.append(rec.finish(t, summary, self.rf, self.sensors, self.weather, self.raw_buffers, hist,
+                                          self._event_done))
+        self.say("MC", f"EVENT CLOSED {rec.id} ({summary['duration_s']:.1f}s) tags: {' '.join(tags) or '-'}")
+
+    def _event_done(self, eid, folder, summary):
+        rel = os.path.relpath(folder, self.data_dir).replace(os.sep, "/")
+        entry = self._event_entry(summary, rel)
+        with self.lock:
+            self.events = [e for e in self.events if e["id"] != eid] + [entry]
+        self.say("MC", f"{eid} saved: {len(summary.get('files', []))} files")
+
+    @staticmethod
+    def _event_entry(s, rel):
+        return {"id": s["id"], "dir": rel, "project": s.get("project", ""), "start_utc": s["start_utc"],
+                "duration_s": s["duration_s"],
+                "tags": s.get("tags", []), "reason": s.get("reason", ""), "files": s.get("files", []),
+                "targets": [{"camera": x["camera"], "target_id": x["target_id"], "classification": x.get("classification"),
+                             "duration_s": x.get("duration_s"), "sharp_turns": x.get("sharp_turns", 0)}
+                            for x in s.get("targets", [])],
+                "triangulation": s.get("triangulation"), "simulated": s.get("simulated")}
+
+    def _load_events(self):
+        out = []
+        for p in glob.glob(os.path.join(self.data_dir, "**", "event.json"), recursive=True):
+            if "submissions" in p:
+                continue
+            try:
+                with open(p, encoding="utf-8") as f:
+                    s = json.load(f)
+                out.append(self._event_entry(s, os.path.relpath(os.path.dirname(p), self.data_dir).replace(os.sep, "/")))
+            except Exception:
+                pass
+        out.sort(key=lambda e: e["start_utc"])
+        return out[-300:]
+
+    # ---------------------------------------------------------------- commands
+    def command(self, c):
+        cmd = c.get("cmd")
+        cam = c.get("cam")
+        d = self.dau(cam) if cam else None
+        if cmd == "go_live":
+            self.go_live()
+        elif cmd == "standby":
+            self.standby()
+        elif cmd == "align":
+            return self.align(cam, c.get("ref", "moon"), c.get("az"), c.get("el"))
+        elif cmd == "arm":
+            d.armed = bool(c.get("value", not d.armed))
+            self.say(d.name, "detection ARMED" if d.armed else "detection STANDBY")
+        elif cmd == "follow":
+            d.follow = bool(c.get("value", not d.follow))
+            if not d.follow:
+                d.ptz.stop()
+            self.say(d.name, f"PTZ follow {'ON' if d.follow else 'OFF'}")
+        elif cmd == "auto_zoom":
+            d.auto_zoom = bool(c.get("value", not d.auto_zoom))
+        elif cmd == "debug":
+            d.debug_view = bool(c.get("value", not d.debug_view))
+        elif cmd == "release":
+            d.release()
+        elif cmd == "lock_at":
+            d.lock_at(c["x"], c["y"])
+            self.say(d.name, f"operator designated target at ({c['x']:.0f},{c['y']:.0f})")
+        elif cmd == "jog":
+            sp = float(c.get("speed", 0.25))
+            d.ptz.set_rates(float(c.get("pan", 0)) * sp * d.cam["ptz"]["max_pan_dps"],
+                            float(c.get("tilt", 0)) * sp * d.cam["ptz"]["max_tilt_dps"],
+                            float(c.get("zoom", 0)) * 0.8, hold=float(c.get("hold", 0.35)))
+        elif cmd == "stop":
+            d.ptz.stop()
+        elif cmd == "home":
+            if d.lock:
+                d.release()
+            d.ptz.go_home()
+            self.say(d.name, "slewing to home position")
+        elif cmd == "set_home":
+            h = d.ptz.set_home()
+            self.say(d.name, f"home set to AZ {h[0]:.2f} EL {h[1]:.2f} Z {h[2]:.1f}")
+        elif cmd == "goto":
+            d.ptz.goto(float(c["az"]), float(c["el"]), c.get("zoom"))
+        elif cmd == "cue":
+            return self._cue(c)
+        elif cmd == "record":
+            self.manual_record = bool(c.get("value", not self.manual_record))
+            self.say("MC", "operator recording " + ("START" if self.manual_record else "STOP"))
+        elif cmd == "mark":
+            self.say("OPERATOR", c.get("text") or "MARK")
+        elif cmd == "sim_spawn":
+            if not self.world:
+                return {"ok": False, "error": "simulator not running"}
+            oid = self.world.spawn(c.get("kind", "anomaly"))
+            self.say("SIM", f"spawned {c.get('kind')} #{oid}")
+        elif cmd == "sim_mode":
+            if self.world:
+                self.world.set_mode(c.get("value", "night"))
+                for dd in self.daus:
+                    dd.det.reset()
+        elif cmd == "rf_burst":
+            self.rf.inject_burst()
+        elif cmd == "sensor_disturb":
+            self.sensors.disturb()
+        else:
+            return {"ok": False, "error": f"unknown command {cmd}"}
+        return {"ok": True}
+
+    def _cue(self, c):
+        """Point one DAU at the target another DAU holds (handoff for triangulation)."""
+        src, dst = self.dau(c["from"]), self.dau(c["to"])
+        lk = src.lock
+        if not lk:
+            return {"ok": False, "error": f"{src.name} has no target"}
+        if self.tri and self.tri.get("fresh"):
+            p = np.array(self.tri["enu"])
+            how = "3D fix"
+        elif lk.match and lk.match.get("range_km"):
+            p = self.sites_enu[src.site_id] + geo.dir_from_azel(lk.az, lk.el) * lk.match["range_km"] * 1000
+            how = "ADS-B range"
+        else:
+            rng = float(c.get("range_m", self.cfg["follow"]["cue_range_m"]))
+            p = self.sites_enu[src.site_id] + geo.dir_from_azel(lk.az, lk.el) * rng
+            how = f"assumed range {rng / 1000:.1f} km"
+        az, el, _ = geo.azel_range(self.sites_enu[dst.site_id], p)
+        if dst.lock:
+            dst.release(ignore=False, why=f"dropped for cue from {src.name}")
+        dst.ptz.goto(az, el, 1.0)
+        dst.no_autolock_until = time.time() + 1.5
+        self.say("MC", f"CUE {src.name} TGT-{lk.id:03d} -> {dst.name}: AZ {az:.2f} EL {el:.2f} ({how})")
+        return {"ok": True, "az": az, "el": el}
+
+    # ---------------------------------------------------------------- state
+    def state(self):
+        t = time.time()
+        acs, trails = self.adsb.snapshot()
+        site = self.cfg["sites"]["A"]
+        maz, mel, ill = moon_azel(t, site["lat"], site["lon"])
+        saz, sel = sun_azel(t, site["lat"], site["lon"])
+        tri = None
+        if self.tri:
+            tri = dict(self.tri)
+            tri["age_s"] = round(t - tri["t"], 1)
+            tri["trail"] = [[round(float(p[0])), round(float(p[1])), round(float(p[2]))]
+                            for _, p in list(self.tri_hist)[-200::2]]
+        with self.lock:
+            log_tail = list(self.log_lines)[-80:]
+            events = self.events[-40:]
+        return {
+            "t": t, "utc": utc_iso(t), "uptime_s": round(t - self.started),
+            "system": self.cfg["system"]["name"], "mission_id": id(self), "mode": self.mode,
+            "project": self.project, "setup_done": bool(self.cfg["system"].get("setup_done")),
+            "live": self.live,
+            "session": None if not self.session else {**self.session, "elapsed_s": round(t - self.session["start"])},
+            "sites": {sid: {**s, "enu": [round(float(v), 1) for v in self.sites_enu[sid]]}
+                      for sid, s in self.cfg["sites"].items()},
+            "daus": [d.state() for d in self.daus],
+            "aircraft": [{"hex": a["hex"], "flight": a["flight"], "alt_ft": a["alt_ft"], "gs_kt": a["gs_kt"],
+                          "track": a["track"], "squawk": a["squawk"], "lat": a["lat"], "lon": a["lon"],
+                          "e": round(float(a["enu"][0])), "n": round(float(a["enu"][1])),
+                          "sites": {k: {kk: round(vv, 3) for kk, vv in v.items()} for k, v in a["sites"].items()},
+                          "trail": trails.get(a["hex"], [])[-30:]} for a in acs],
+            "adsb_status": self.adsb.status,
+            "tri": tri,
+            "rf": self.rf.snapshot(),
+            "sensors": self.sensors.snapshot(),
+            "weather": {"status": self.weather.status, **self.weather.current},
+            "sky": {"sun": {"az": round(saz, 2), "el": round(sel, 2)},
+                    "moon": {"az": round(maz, 2), "el": round(mel, 2), "illum": round(ill, 2)}},
+            "recording": self.recording,
+            "event": None if not self.recorder else {
+                "id": self.recorder.id, "elapsed_s": round(t - self.recorder.t_start, 1),
+                "reason": self.recorder.reason},
+            "manual_record": self.manual_record,
+            "log": log_tail,
+            "events": events,
+            "sim": {"active": self.world is not None, "mode": self.world.mode if self.world else None},
+            "ffmpeg": bool(self.ffmpeg),
+        }

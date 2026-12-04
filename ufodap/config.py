@@ -1,0 +1,229 @@
+"""System configuration: one JSON file describes sites, cameras and every module.
+
+The full config is copied into every event folder so recorded data always carries
+the settings it was collected with.
+"""
+import copy
+import json
+import os
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_DIR = os.path.join(ROOT, "config")
+DEFAULT_PATH = os.path.join(CONFIG_DIR, "system.json")
+
+
+def _camera(cid, name, site, home_az, password=""):
+    return {
+        "id": cid,
+        "name": name,
+        "site": site,
+        "enabled": True,
+        # "sim" renders the shared simulated sky; "rtsp" uses a real IP camera.
+        "source": "sim",
+        "model": "Dahua 5A825GANR",
+        "rtsp": {
+            "host": "192.168.1.109",
+            "port": 554,
+            "user": "admin",
+            "password": password,
+            "path": "/cam/realmonitor?channel=1&subtype=0",
+        },
+        "onvif": {"enabled": True, "port": 80, "profile": None},
+        "ptz": {
+            "max_zoom": 25.0,
+            "hfov_wide_deg": 58.0,
+            # Raw ONVIF generic space -> degrees: deg = offset + scale * raw.
+            # Fitted from one sample (raw 0.891,-0.471 == OSD P19.6 T62.2); calibrate.
+            "pan_offset": 180.0,
+            "pan_scale": -180.0,
+            "tilt_offset": 0.0,
+            "tilt_scale": -132.06,
+            "zoom_min_raw": 0.04,
+            "north_offset_deg": 0.0,
+            "max_pan_dps": 100.0,
+            "max_tilt_dps": 60.0,
+            "home": {"az": home_az, "el": 35.0, "zoom": 1.0},
+        },
+    }
+
+
+DEFAULT = {
+    "system": {
+        "name": "UFO DAP",
+        # "dual": two DAUs at two sites (triangulation); "single": first camera only.
+        "mode": "dual",
+        "setup_done": False,
+        "project": {"name": "Untitled Project", "operator": "", "location": "", "notes": ""},
+        "data_dir": "data",
+        "http_host": "127.0.0.1",
+        "http_port": 8040,
+        "ffmpeg": "",
+    },
+    "sites": {
+        "A": {"name": "SITE ALPHA", "lat": 36.2000, "lon": -115.4000, "alt_m": 900.0},
+        "B": {"name": "SITE BRAVO", "lat": 36.2080, "lon": -115.3600, "alt_m": 912.0},
+    },
+    "cameras": [
+        _camera("cam1", "DAU-1", "A", 40.0),
+        _camera("cam2", "DAU-2", "B", 335.0),
+    ],
+    "processing": {"width": 1280, "height": 720, "jpeg_quality": 80},
+    "detect": {
+        "bg_alpha": 0.04,
+        "warmup_frames": 12,
+        "k_sigma": 5.0,
+        "min_threshold": 10.0,
+        "min_area": 2,
+        "max_area": 4000,
+        "max_blobs": 60,
+        "local_k_sigma": 4.0,
+        "local_min_threshold": 8.0,
+        # Normalised [x0, y0, x1, y1] regions ignored by detection (camera OSD text).
+        "mask_rects": [[0.0, 0.88, 0.25, 1.0], [0.70, 0.88, 1.0, 1.0]],
+    },
+    "track": {
+        "gate_px": 40.0,
+        "confirm_hits": 10,
+        "confirm_ratio": 0.6,
+        "min_travel_px": 8.0,
+        "max_misses": 8,
+        "lock_max_misses": 45,
+        "lock_roi_px": 90,
+        "sharp_turn_deg": 50.0,
+        "sharp_turn_window_s": 0.6,
+    },
+    "follow": {
+        "kp": 2.2,
+        "kff": 1.0,
+        "deadband_frac": 0.02,
+        # Seconds to keep following a target identified as a known aircraft before
+        # releasing it and ignoring that aircraft for skip_identified_s (0 = never).
+        "release_identified_s": 20,
+        "skip_identified_s": 180,
+        "return_home_s": 10,
+        "auto_zoom": True,
+        "auto_zoom_target_frac": 0.035,
+        "auto_zoom_max": 12.0,
+        "cue_range_m": 4000.0,
+        "auto_cue": True,
+    },
+    "record": {
+        "pre_s": 4.0,
+        "post_s": 4.0,
+        "max_s": 180.0,
+        "fps": 25,
+        "codec": "libx264",
+        "crf": 23,
+        "frame_interval": 15,
+        "raw_segments": True,
+        "path_video": True,
+    },
+    "adsb": {
+        # "sim" (from the simulator), "dump1090" (readsb/dump1090/tar1090 aircraft.json), or "off"
+        "source": "sim",
+        "url": "http://127.0.0.1:8080/data/aircraft.json",
+        "poll_s": 1.0,
+        "radius_km": 60.0,
+        "match_deg": 1.5,
+    },
+    "rf": {
+        # "sim", "rtl_power" (needs rtl_power on PATH and an RTL-SDR), or "off"
+        "source": "sim",
+        "f_start_mhz": 24.0,
+        "f_stop_mhz": 1700.0,
+        "bins": 400,
+        "interval_s": 1.0,
+        "gain_db": 40,
+        "trigger_db": 15.0,
+        "trigger_records": False,
+    },
+    "sensors": {
+        # "sim", "serial" (JSON lines from a microcontroller), or "off"
+        "source": "sim",
+        "serial_port": "",
+        "baud": 115200,
+        "interval_s": 1.0,
+        "triggers": {
+            "mag_total_ut": 1.5,
+            "emf_mg": 2.0,
+            "rad_cpm": 25.0,
+        },
+        "trigger_records": False,
+    },
+    "weather": {
+        # "sim" or "open-meteo" (sends site A coordinates to api.open-meteo.com)
+        "source": "sim",
+        "poll_s": 600,
+    },
+    "sim": {
+        "mode": "night",
+        "seed": 7,
+        "fps": 25,
+        "aircraft": 4,
+        "auto_anomaly_s": 75,
+        "birds": True,
+        "satellites": True,
+    },
+}
+
+
+def deep_merge(base, over):
+    out = copy.deepcopy(base)
+    for k, v in (over or {}).items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load(path=None):
+    path = path or DEFAULT_PATH
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        save(DEFAULT, path)
+        return copy.deepcopy(DEFAULT)
+    with open(path, encoding="utf-8") as f:
+        user = json.load(f)
+    cfg = deep_merge(DEFAULT, {k: v for k, v in user.items() if k != "cameras"})
+    # Cameras are a list: merge each against the default camera template.
+    if "cameras" in user:
+        cams = []
+        for i, c in enumerate(user["cameras"]):
+            tmpl = DEFAULT["cameras"][min(i, len(DEFAULT["cameras"]) - 1)]
+            cams.append(deep_merge(tmpl, c))
+        cfg["cameras"] = cams
+    return cfg
+
+
+def save(cfg, path=None):
+    path = path or DEFAULT_PATH
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    os.replace(tmp, path)
+
+
+def data_dir(cfg):
+    d = cfg["system"]["data_dir"]
+    if not os.path.isabs(d):
+        d = os.path.join(ROOT, d)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def project_slug(cfg):
+    import re
+    name = cfg["system"].get("project", {}).get("name") or "project"
+    return re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-")[:60] or "project"
+
+
+def find_ffmpeg(cfg):
+    import shutil
+
+    cands = [cfg["system"].get("ffmpeg") or "", shutil.which("ffmpeg") or "",
+             r"C:\Program Files (x86)\OTDAU\_internal\ffmpeg.exe"]
+    for c in cands:
+        if c and os.path.exists(c):
+            return c
+    return None

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# Local settings hold camera credentials
+config/system.json
+config/*.tmp
+# Recorded data, logs, UI browser profile
+data/
