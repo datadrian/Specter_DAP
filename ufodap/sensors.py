@@ -38,6 +38,23 @@ class EnvSensors(threading.Thread):
         self.rng = random.Random(5)
         self.sim_state = {"temp": 11.0, "hum": 38.0, "pres": 1016.0, "dist": 0.0, "dist_v": 0.0}
         self.sim_disturb = 0
+        self.quiet_until = 0.0       # the camera head is moving: its motors disturb a nearby magnetometer
+        self.episode = {}            # sensor -> time it was last over its threshold (one alert per disturbance)
+        self.over = {}               # sensor -> consecutive readings over the threshold
+
+    def hold(self, until):
+        """Ignore sensor triggers until this time (called while the camera head moves)."""
+        self.quiet_until = max(self.quiet_until, until)
+
+    def effective_threshold(self, key, values):
+        """The configured threshold, raised to 6x the sensor's own measured noise when it is noisier than that."""
+        thr = float(self.c["triggers"][key])
+        if key == "rad_cpm" or len(values) < 20:
+            return thr
+        v = sorted(values)
+        med = v[len(v) // 2]
+        mad = sorted(abs(x - med) for x in values)[len(values) // 2]
+        return max(thr, 6.0 * 1.4826 * mad)
 
     def run(self):
         src = self.c["source"]
@@ -124,18 +141,28 @@ class EnvSensors(threading.Thread):
         with self.lock:
             trig = None
             if len(self.history) > 20:
-                for key, thr in self.c["triggers"].items():
+                for key in self.c["triggers"]:
                     if key not in d:
                         continue
-                    recent = sorted(h[1].get(key, d[key]) for h in list(self.history)[-60:])
-                    base = recent[len(recent) // 2]
+                    recent = [h[1].get(key, d[key]) for h in list(self.history)[-60:]]
+                    base = sorted(recent)[len(recent) // 2]
+                    thr = self.effective_threshold(key, recent)
                     dev = d[key] - base if key != "rad_cpm" else d[key]
-                    if abs(dev) > thr if key != "rad_cpm" else dev > thr:
+                    hit = (abs(dev) > thr if key != "rad_cpm" else dev > thr) and now >= self.quiet_until
+                    self.over[key] = self.over.get(key, 0) + 1 if hit else 0
+                    if self.over[key] < 2:            # one odd reading is noise; two in a row is a change
+                        continue
+                    new = now - self.episode.get(key, 0.0) > 15.0
+                    self.episode[key] = now
+                    if new:
                         trig = {"t": now, "sensor": key, "value": d[key], "baseline": round(base, 3),
-                                "deviation": round(dev, 3)}
+                                "deviation": round(dev, 3), "threshold": round(thr, 3)}
                         break
+                    trig = self.active_trigger if self.active_trigger and \
+                        self.active_trigger.get("sensor") == key else None
+                    break
             self.active_trigger = trig
-            if trig and (not self.triggers or now - self.triggers[-1]["t"] > 10):
+            if trig and (not self.triggers or self.triggers[-1] is not trig):
                 self.triggers.append(trig)
             self.latest = d
             self.history.append((now, d))
@@ -145,7 +172,9 @@ class EnvSensors(threading.Thread):
             hist = list(self.history)[-n:]
             return {
                 "status": self.status, "latest": self.latest, "active": self.active_trigger,
-                "triggers": list(self.triggers)[-6:], "fields": self.fields, "thresholds": self.c["triggers"],
+                "triggers": list(self.triggers)[-6:], "fields": self.fields,
+                "thresholds": {k: round(self.effective_threshold(k, [h[1][k] for h in hist[-60:] if k in h[1]]), 3)
+                               for k in self.c["triggers"]},
                 "series": {k: [round(h[1].get(k, 0), 3) for h in hist] for k, _, _ in self.fields},
             }
 

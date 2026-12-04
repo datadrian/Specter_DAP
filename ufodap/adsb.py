@@ -205,7 +205,10 @@ class ADSBReceiver(threading.Thread):
             idx = int(self.c.get("device_index", 1))
             self.decoder = f"built-in decoder on dongle {idx}" if self.sbs.connected else self.sbs.error
             if self.sbs.connected:
-                return self.sbs.reports(), True, f"dongle {idx}, {self.sbs.rate:.0f} msg/s"
+                pk = self.sbs.dec.peak_db
+                hear = "" if pk is None else (f", pulses {pk:.0f} dB over noise" if pk >= 18 else
+                                              f", only noise ({pk:.0f} dB) - check the 1090 MHz antenna")
+                return self.sbs.reports(), True, f"dongle {idx}, {self.sbs.rate:.1f} msg/s{hear}"
             return [], False, self.sbs.error or "starting the dongle"
         if self.proc and self.proc.poll() is not None:
             note = f"decoder exited (code {self.proc.returncode}) - is dongle {self.c.get('device_index', 1)} plugged in and free?"

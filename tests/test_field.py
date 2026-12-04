@@ -334,6 +334,51 @@ class SensorUnit(unittest.TestCase):
         self.assertEqual(msdau.snapshot_for({"msdau": {"host": ""}})["status"], "not set")
 
 
+class FalseAlarms(unittest.TestCase):
+    def test_grain_hops_are_not_confirmed_but_a_steady_mover_is(self):
+        from ufodap.detect import Det
+        from ufodap.track import MultiTracker
+        cfg = config.deep_merge(config.DEFAULT, {})
+        rng = np.random.default_rng(2)
+        mt = MultiTracker(cfg)
+        confirmed_noise = set()
+        for i in range(300):                      # 10 s of 16 random specks a frame
+            dets = [Det(float(x), float(y), int(x), int(y), 3, 3, 4, 1.2, 1)
+                    for x, y in rng.uniform([0, 0], [1280, 720], (16, 2))]
+            dets.append(Det(100.0 + 2.5 * i, 600.0 - 1.2 * i, 0, 0, 3, 3, 4, 1.5, 1))   # one real mover
+            for tr in mt.update(dets, i / 30.0):
+                if tr.confirmed:
+                    confirmed_noise.add((tr.id, abs(tr.y - (600.0 - 1.2 * i)) < 6 and abs(tr.x - (100 + 2.5 * i)) < 6))
+        movers = {k for k, on_path in confirmed_noise if on_path}
+        self.assertTrue(movers)
+        self.assertEqual(len(confirmed_noise) - len(movers), 0)
+
+    def test_a_noisy_magnetometer_does_not_cry_wolf(self):
+        from ufodap.sensors import EnvSensors
+        cfg = config.deep_merge(config.DEFAULT, {"sensors": {"source": "off"}})
+        s = EnvSensors(cfg)
+        rng = np.random.default_rng(3)
+        for _ in range(200):                      # 0.85 uT of jitter around 113 uT, like the real unit
+            s._ingest({"mag_total_ut": 113.0 + rng.normal(0, 0.85)})
+        self.assertEqual(len(s.triggers), 0)
+        for _ in range(6):                        # a real 12 uT jump, held for several readings
+            s._ingest({"mag_total_ut": 125.0 + rng.normal(0, 0.85)})
+        self.assertEqual(len(s.triggers), 1)      # one alert for one disturbance
+
+    def test_no_sensor_alerts_while_the_camera_moves(self):
+        import time
+        from ufodap.sensors import EnvSensors
+        cfg = config.deep_merge(config.DEFAULT, {"sensors": {"source": "off"}})
+        s = EnvSensors(cfg)
+        rng = np.random.default_rng(4)
+        for _ in range(60):
+            s._ingest({"mag_total_ut": 113.0 + rng.normal(0, 0.1)})
+        s.hold(time.time() + 60)
+        for _ in range(6):
+            s._ingest({"mag_total_ut": 140.0})
+        self.assertEqual(len(s.triggers), 0)
+
+
 class DirectSweep(unittest.TestCase):
     """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
 

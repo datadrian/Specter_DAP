@@ -49,12 +49,13 @@ class RFScanner(threading.Thread):
         super().__init__(daemon=True, name="rf")
         self.c = cfg["rf"]
         self.cfg = cfg
-        if self.c["source"] == "msdau":       # the sensor unit's SDR watches its own, narrower band
-            self.freqs = np.linspace(self.c.get("msdau_start_mhz", 400.0), self.c.get("msdau_stop_mhz", 500.0),
-                                     self.c["bins"])
+        if self.c["source"] == "msdau":       # the sensor unit's SDR: its own band, swept piece by piece
+            f0, f1 = sorted((float(self.c.get("msdau_start_mhz", 24.0)), float(self.c.get("msdau_stop_mhz", 1766.0))))
+            f0, f1 = max(24.0, f0), min(1766.0, f1)
+            self.freqs = np.linspace(f0, f1, int(max(self.c["bins"], min(1800, (f1 - f0) / 1.0))))
         else:
             self.freqs = np.linspace(self.c["f_start_mhz"], self.c["f_stop_mhz"], self.c["bins"])
-        self.row = np.full(self.c["bins"], -100.0)
+        self.row = np.full(self.freqs.size, np.nan)        # nothing measured yet
         self.baseline = None
         self.envelope = None
         self.threshold = None
@@ -248,8 +249,16 @@ class RFScanner(threading.Thread):
             self.status = "NO RECEIVER (sensor unit address not set)"
             return
         f0, f1 = float(self.freqs[0]), float(self.freqs[-1])
-        link.set_rf(f0, f1, self.c.get("gain_db", 40))
-        last = None
+        gain = self.c.get("gain_db", 40)
+        # The unit only sends a sweep once it has covered the whole band it was given, at about 6 MHz a second.
+        # For a wide band, step it through pieces and draw each one as it arrives; anomaly checks run once
+        # every piece has been seen, so each part of the band is compared with its own last reading.
+        piece = float(self.c.get("msdau_piece_mhz", 100.0))
+        edges = list(np.arange(f0, f1, piece)) + [f1] if f1 - f0 > piece * 1.2 else [f0, f1]
+        pieces = list(zip(edges[:-1], edges[1:]))
+        full = np.full(self.freqs.size, np.nan)
+        k, last, t_piece, t_pass = 0, None, time.time(), time.time()
+        link.set_rf(*pieces[0], gain)
         while self.running:
             r = link.latest
             if not link.connected or r is None:
@@ -258,13 +267,27 @@ class RFScanner(threading.Thread):
                 self.status = "NO RECEIVER (no SDR plugged into the sensor unit)"
             elif r["sweep"] != last:
                 last = r["sweep"]
-                row = bin_spectrum(r["freqs_mhz"], r["power_db"], self.freqs)
-                if row is None:
-                    self.status = f"SENSOR UNIT SDR retuning to {f0:.0f}-{f1:.0f} MHz"
-                else:
-                    self._ingest(row)
-                    self.status = (f"SENSOR UNIT SDR {f0:.0f}-{f1:.0f} MHz"
-                                   + (f", {link.sweep_s:.0f} s per sweep" if link.sweep_s else ""))
+                a, b = pieces[k]
+                sel = (self.freqs >= a - 1e-6) & (self.freqs <= b + 1e-6)
+                part = bin_spectrum(r["freqs_mhz"], r["power_db"], self.freqs[sel]) if sel.sum() >= 2 else None
+                if part is not None:
+                    full[sel] = part
+                    with self.lock:                     # draw the new piece straight away
+                        self.row = np.where(np.isnan(full), self.row, full)
+                    k += 1
+                    t_piece = time.time()
+                    if k == len(pieces):                # every piece seen: one complete sweep
+                        self._ingest(full.copy())
+                        self.pass_s = time.time() - t_pass
+                        k, t_pass = 0, time.time()
+                    link.set_rf(*pieces[k], gain)
+                a, b = pieces[k]
+                self.status = (f"SENSOR UNIT SDR {f0:.0f}-{f1:.0f} MHz · now {a:.0f}-{b:.0f}"
+                               + (f" · full sweep every {self.pass_s / 60:.1f} min" if getattr(self, "pass_s", 0)
+                                  else f" · piece {k + 1}/{len(pieces)}"))
+            if time.time() - t_piece > 90:                # a piece never arrived: ask again
+                link.set_rf(*pieces[k], gain)
+                t_piece = time.time()
             time.sleep(0.25)
 
     def _ingest(self, row):
@@ -301,11 +324,17 @@ class RFScanner(threading.Thread):
                         or abs(self.triggers[-1]["f_mhz"] - trig["f_mhz"]) > 5:
                     self.triggers.append(trig)
 
+    def _shown(self):
+        """The row for display: parts not measured yet sit at the floor of what has been."""
+        r = self.row
+        fin = np.isfinite(r)
+        return np.where(fin, r, float(r[fin].min()) if fin.any() else -100.0)
+
     def snapshot(self):
         with self.lock:
             return {
                 "status": self.status, "f_start": float(self.freqs[0]), "f_stop": float(self.freqs[-1]),
-                "row": [round(float(v), 1) for v in self.row],
+                "row": [round(float(v), 1) for v in self._shown()],
                 "baseline": [round(float(v), 1) for v in self.baseline] if self.baseline is not None else [],
                 "threshold": [round(float(v), 1) for v in self.threshold] if self.threshold is not None else [],
                 "trigger_db": self.c["trigger_db"], "active": self.active_trigger,
@@ -314,7 +343,7 @@ class RFScanner(threading.Thread):
             }
 
     def _peak(self):
-        i = int(np.argmax(self.row))
+        i = int(np.nanargmax(self.row)) if np.isfinite(self.row).any() else 0
         return {"f_mhz": round(float(self.freqs[i]), 2), "dbm": round(float(self.row[i]), 1)}
 
     def rows_since(self, t0):

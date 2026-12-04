@@ -89,7 +89,7 @@ def draw(img, dau, pose, ts, tracks, lock, aircraft, recording, mission_state):
         if tr.confirmed:
             brackets(img, tr.x, tr.y, half + 3, AMBER, 1)
             text(img, f"C{tr.id}", (tr.x + half + 5, tr.y - half), 0.38, AMBER)
-        elif tr.hits >= 3:
+        elif tr.hits >= 6 and tr.coherent(2.5, 0.5):     # only candidates already moving like something real
             cv2.rectangle(img, (int(tr.x - half), int(tr.y - half)), (int(tr.x + half), int(tr.y + half)),
                           YELLOW, 1, cv2.LINE_AA)
     # ADS-B augmentation: aircraft inside the field of view

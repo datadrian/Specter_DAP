@@ -414,3 +414,8 @@ a.gobtn { text-decoration: none; display: inline-flex; align-items: center; }
 .cam.manual .video .hint { color: var(--amber, #ffb020); }
 .cam .mode.MANUAL { color: var(--amber, #ffb020); }
 .cam [data-c="manual"].on { background: var(--amber, #ffb020); color: #111; border-color: var(--amber, #ffb020); }
+
+/* single-camera mode: the triangulation panel becomes a large sky view beside the spectrum */
+#triPanel.single .tri { display: none; }
+#triPanel.single .opsbottom { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); }
+#triPanel:not(.single) #skyHint { display: none; }

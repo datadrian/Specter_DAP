@@ -328,13 +328,14 @@ function renderTri() {
   const t = S.tri, live = t && t.fresh;
   const ids = Object.keys(S.sites);
   const cell = (label, val, unit, cls = "") => `<div class="big ${cls}"><small>${label}</small><span>${val}</span><em>${unit}</em></div>`;
-  if (S.mode === "single" || S.daus.length < 2) {
-    $("#triSub").textContent = "SINGLE-CAMERA MODE";
+  const single = S.mode === "single" || S.daus.length < 2;
+  $("#triPanel").classList.toggle("single", single);
+  $("#triPanel .ph b").textContent = single ? "SKY & RADIO" : "TRIANGULATION";
+  $("#rfMiniCap").textContent = `RF ${fx(S.rf.f_start, 0)}–${fx(S.rf.f_stop, 0)} MHz`;
+  if (single) {
     const l = S.daus[0]?.lock;
-    $("#tri").innerHTML = cell("TARGET AZIMUTH", l ? fx(l.az, 2) : "—", "°", "mag") + cell("TARGET ELEVATION", l ? fx(l.el, 2) : "—", "°")
-      + cell("ANGULAR RATE", l ? fx(l.rate[2], 2) : "—", "°/s")
-      + `<div class="big" style="grid-column:1/4"><small>TRIANGULATION OFF</small><span style="font-size:12.5px;font-family:var(--ui);color:var(--dim)">
-         One camera gives direction only. Range, altitude and speed need a second camera at another site — run the setup wizard and pick two-site mode.</span></div>`;
+    $("#triSub").textContent = l ? `TGT-${String(l.id).padStart(3, "0")} · AZ ${fx(l.az, 2)}° · EL ${fx(l.el, 2)}° · ${fx(l.rate[2], 2)}°/s`
+      : "CLICK THE SKY TO POINT THE CAMERA · ONE CAMERA GIVES DIRECTION, NOT RANGE";
     $("#triQ").innerHTML = `<span class="tag dim">BEARING ONLY</span>`; return;
   }
   $("#triSub").textContent = "2-SITE FIX";
@@ -487,6 +488,7 @@ function renderSky(c, compact) {
   const R = Math.min(W, H) / 2 - (compact ? 14 : 22), cx = W / 2, cy = H / 2;
   if (R < 10) return;  // panel not laid out yet
   const P = (az, el) => { const r = R * (90 - Math.max(-5, el)) / 90, a = az * Math.PI / 180; return [cx + r * Math.sin(a), cy - r * Math.cos(a)]; };
+  c._sky = { R, cx, cy };
   g.strokeStyle = "#15293a";
   [0, 30, 60].forEach(e => { g.beginPath(); g.arc(cx, cy, R * (90 - e) / 90, 0, 7); g.stroke(); });
   for (let a = 0; a < 360; a += 30) { const [x, y] = P(a, 0); g.beginPath(); g.moveTo(cx, cy); g.lineTo(x, y); g.stroke(); }
@@ -523,8 +525,36 @@ function renderSky(c, compact) {
       const [tx, ty] = P(d.lock.az, d.lock.el); g.fillStyle = "#ff4d5e"; g.beginPath(); g.arc(tx, ty, 4, 0, 7); g.fill();
     }
   });
+  if (c._hover) {                                   // where a click would send the camera
+    const [x, y] = P(c._hover.az, c._hover.el);
+    g.strokeStyle = "#ffffff"; g.globalAlpha = 0.7; g.beginPath(); g.arc(x, y, 6, 0, 7); g.moveTo(x - 10, y); g.lineTo(x + 10, y); g.moveTo(x, y - 10); g.lineTo(x, y + 10); g.stroke(); g.globalAlpha = 1;
+    g.fillStyle = "#e8f1f7"; g.font = "10px Consolas";
+    g.fillText(`AZ ${fx(c._hover.az, 1)}° EL ${fx(c._hover.el, 1)}°`, Math.min(x + 10, W - 120), Math.max(12, y - 10));
+  }
   if (!compact) $("#skySub").textContent = `SUN ${fx(sun.el, 0)}° · MOON ${fx(moon.el, 0)}° · SATELLITES: ${S.sky.sat_status || "off"}`;
 }
+
+// Click the sky to point a camera there. With two cameras: click = first camera, shift-click = second.
+function skyAzEl(c, ev) {
+  const k = c._sky; if (!k) return null;
+  const r = c.getBoundingClientRect();
+  const dx = ev.clientX - r.left - k.cx, dy = k.cy - (ev.clientY - r.top);
+  const rr = Math.hypot(dx, dy); if (rr > k.R * 95 / 90) return null;
+  return { az: (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360, el: Math.max(0, 90 - rr / k.R * 90) };
+}
+function bindSkyAim(c) {
+  c.style.cursor = "crosshair";
+  c.onmousemove = ev => { c._hover = skyAzEl(c, ev); };
+  c.onmouseleave = () => { c._hover = null; };
+  c.onclick = ev => {
+    const p = skyAzEl(c, ev); if (!p || !S?.daus.length) return;
+    const d = S.daus[ev.shiftKey && S.daus[1] ? 1 : 0];
+    if (d.calibrating) return toast(`${d.name} is calibrating`);
+    api("aim", { cam: d.id, az: +p.az.toFixed(2), el: +p.el.toFixed(2), release: true });
+    toast(`${d.name} → AZ ${fx(p.az, 1)}° EL ${fx(p.el, 1)}°`);
+  };
+}
+bindSkyAim($("#skyOps")); bindSkyAim($("#sky"));
 
 // ---------------------------------------------------------------- RF
 let DBMIN = -110, DBMAX = -30;

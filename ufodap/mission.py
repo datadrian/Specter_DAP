@@ -527,6 +527,8 @@ class Mission:
 
     def _triggers(self, t):
         reasons = []
+        if any(d.pose.get("moving") or d.pose.get("cmd_active") for d in self.daus if not d.simulated):
+            self.sensors.hold(t + 3.0)
         for d in self.daus:
             lk = d.lock
             if lk and lk.hits > 5:
@@ -702,6 +704,8 @@ class Mission:
         elif cmd == "aim":
             if d.calibrating:
                 return {"ok": False, "error": "calibration is running"}
+            if c.get("release") and d.lock:           # pointed somewhere else from the sky view
+                d.release(ignore=False, why="operator re-aimed the camera")
             az = float(c["az"]) % 360.0 if c.get("az") is not None else d.pose["az"]
             el = max(-5.0, min(89.5, float(c["el"]))) if c.get("el") is not None else d.pose["el"]
             zoom = c.get("zoom")

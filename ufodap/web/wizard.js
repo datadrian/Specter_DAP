@@ -58,7 +58,7 @@ async function openWizard() {
       adsb_dev: cfg.adsb.device_index, rf_dev: cfg.rf.device_index, sat: cfg.satellites.source,
       topic: cfg.notify.ntfy_topic, n_unid: cfg.notify.unidentified, n_event: cfg.notify.event, n_session: cfg.notify.session,
       remote_on: cfg.remote.enabled, pin: cfg.remote.pin, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
-      msdau_host: (cfg.msdau || {}).host || "", rf_f0: cfg.rf.msdau_start_mhz ?? 400, rf_f1: cfg.rf.msdau_stop_mhz ?? 500,
+      msdau_host: (cfg.msdau || {}).host || "", rf_f0: cfg.rf.msdau_start_mhz ?? 24, rf_f1: cfg.rf.msdau_stop_mhz ?? 1766,
       weather: cfg.weather.source, pre: cfg.record.pre_s, post: cfg.record.post_s,
       sens: cfg.detect.k_sigma >= 5.5 ? "low" : cfg.detect.k_sigma <= 4.5 ? "high" : "normal",
       release: cfg.follow.release_identified_s, rf_rec: cfg.rf.trigger_records, sens_rec: cfg.sensors.trigger_records,
@@ -95,7 +95,7 @@ function payload(finish = false) {
     modules: {
       adsb: { source: W.mod.adsb, url: W.mod.adsb_url, device_index: +W.mod.adsb_dev || 0 },
       rf: { source: W.mod.rf, trigger_records: W.mod.rf_rec, device_index: +W.mod.rf_dev || 0,
-        msdau_start_mhz: Math.min(+W.mod.rf_f0, +W.mod.rf_f1) || 400, msdau_stop_mhz: Math.max(+W.mod.rf_f0, +W.mod.rf_f1) || 500 },
+        msdau_start_mhz: Math.min(+W.mod.rf_f0, +W.mod.rf_f1) || 24, msdau_stop_mhz: Math.max(+W.mod.rf_f0, +W.mod.rf_f1) || 1766 },
       msdau: { host: (W.mod.msdau_host || "").trim() },
       satellites: { source: W.mod.sat },
       notify: { ntfy_topic: (W.mod.topic || "").trim(), unidentified: W.mod.n_unid, event: W.mod.n_event, session: W.mod.n_session },
@@ -559,9 +559,9 @@ function stepSensors() {
         + (["online", "hybrid"].includes(W.mod.adsb) ? `<div class="dim" style="font-size:11px;margin-top:4px">Free community feed (adsb.lol, backup airplanes.live) — no account or API key. Sends this site's position rounded to about 1 km. A few seconds behind real time.</div>` : ""))}
       ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "SDR DONGLE"], ["msdau", "SENSOR UNIT"], ["off", "OFF"]]),
         (W.mod.rf === "msdau" ? `<div class="form" style="margin-top:6px"><div class="row" style="max-width:420px">
-            <div><label>WATCH FROM (MHz)</label><input type="number" min="24" max="1700" data-w="mod.rf_f0"></div>
-            <div><label>TO (MHz)</label><input type="number" min="24" max="1700" data-w="mod.rf_f1"></div></div>
-            <div class="dim" style="font-size:11px">The unit's radio covers about 6 MHz a second: 100 MHz wide is one look every ~17 s, 20 MHz every ~3 s.</div></div>` : "") +
+            <div><label>WATCH FROM (MHz)</label><input type="number" min="24" max="1766" data-w="mod.rf_f0"></div>
+            <div><label>TO (MHz)</label><input type="number" min="24" max="1766" data-w="mod.rf_f1"></div></div>
+            <div class="dim" style="font-size:11px">The unit's radio covers 24–1766 MHz at about 6 MHz a second: the whole range takes ~5 min and is drawn piece by piece as it goes. Narrow it (e.g. 20 MHz, ~3 s) to watch one band closely.</div></div>` : "") +
         (W.mod.rf === "rtl_power" ? `<div class="form" style="margin-top:6px;max-width:200px"><label>RF DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.rf_dev"></div>` : "")
         + `<label class="chk"><input type="checkbox" data-w="mod.rf_rec"> An RF anomaly starts a recording</label>`)}
       ${row("SENSOR PACKAGE", "Magnetometer, EMF, radiation, temperature from a USB microcontroller.", seg("sensors", [["sim", "SIMULATED"], ["msdau", "SENSOR UNIT"], ["serial", "USB / SERIAL"], ["off", "OFF"]]),

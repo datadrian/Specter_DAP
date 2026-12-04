@@ -111,6 +111,8 @@ class ModeSDecoder:
         self.lock = threading.Lock()
         self.msgs = 0           # messages with a good checksum
         self.fixed = 0          # of those, repaired single-bit errors
+        self.peak_db = None     # strongest pulses above the noise floor in recent blocks: tells a dead antenna
+                                # (no pulses at all) from a quiet sky (pulses, but no aircraft close enough)
         self._bit_idx = 16 + 2 * np.arange(MSG_BITS)
 
     # ------------------------------------------------------------ signal -> messages
@@ -124,6 +126,10 @@ class ModeSDecoder:
             self.tail = m
             return []
         self.tail = m[n:]                              # a message cut by the block edge is finished next time
+        floor = float(np.median(m)) + 1e-3
+        top = float(np.max(m))
+        db = 20.0 * np.log10(top / floor)
+        self.peak_db = db if self.peak_db is None else max(db, self.peak_db - 0.5)
         s = [m[k:n + k] for k in range(15)]
         high = (s[0] + s[2] + s[7] + s[9]) / 6.0
         cand = ((s[0] > s[1]) & (s[1] < s[2]) & (s[2] > s[3]) & (s[3] < s[0]) & (s[4] < s[0]) & (s[5] < s[0])

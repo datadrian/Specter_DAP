@@ -93,6 +93,10 @@ DEFAULT = {
         "confirm_hits": 10,
         "confirm_ratio": 0.6,
         "min_travel_px": 8.0,
+        # A candidate is only confirmed if its detections follow a steady path (rules out grain strung together)
+        "require_steady_motion": True,
+        "max_path_rms_px": 1.6,
+        "min_straightness": 0.7,
         "max_misses": 8,
         "lock_max_misses": 45,
         "lock_roi_px": 90,
@@ -153,9 +157,11 @@ DEFAULT = {
         # "sim", "rtl_power" (an RTL-SDR on this PC), "msdau" (the SDR in the camera's sensor unit), or "off"
         "source": "sim",
         "device_index": 0,
-        # Band the sensor unit's SDR watches. It covers about 6 MHz a second: 100 MHz wide = one look every ~17 s.
-        "msdau_start_mhz": 400.0,
-        "msdau_stop_mhz": 500.0,
+        # Band the sensor unit's SDR watches: its whole tuner range by default (RTL-SDR R820T: 24-1766 MHz).
+        # It covers about 6 MHz a second, so the full range takes ~5 min; it is swept in pieces of this size.
+        "msdau_start_mhz": 24.0,
+        "msdau_stop_mhz": 1766.0,
+        "msdau_piece_mhz": 100.0,
         "f_start_mhz": 24.0,
         "f_stop_mhz": 1700.0,
         "bins": 400,
