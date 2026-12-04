@@ -527,7 +527,19 @@ function renderSky(c, compact) {
 }
 
 // ---------------------------------------------------------------- RF
-const DBMIN = -110, DBMAX = -30;
+let DBMIN = -110, DBMAX = -30;
+// Receivers report on different scales (a calibrated one in dBm, a bare dongle in relative dB), so the
+// plot fits itself to what arrives: 10 dB steps, changing only when the data no longer fits well.
+function fitRfScale(rf) {
+  let lo = Infinity, hi = -Infinity;
+  for (const v of rf.row) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  for (const v of rf.baseline || []) if (v < lo) lo = v;
+  for (const v of rf.threshold || []) if (v > hi) hi = v;
+  if (!isFinite(lo) || !isFinite(hi)) return;
+  const wantLo = Math.floor((lo - 8) / 10) * 10, wantHi = Math.max(Math.ceil((hi + 8) / 10) * 10, wantLo + 40);
+  const fits = lo >= DBMIN + 2 && hi <= DBMAX - 2, loose = (DBMAX - DBMIN) > (wantHi - wantLo) + 30;
+  if (!fits || loose) { DBMIN = wantLo; DBMAX = wantHi; }
+}
 function wfColor(v) {
   const t = Math.max(0, Math.min(1, (v - DBMIN) / (DBMAX - 10 - DBMIN)));
   const stops = [[4, 8, 20], [10, 40, 110], [20, 150, 200], [240, 220, 60], [255, 80, 40]];
@@ -538,6 +550,7 @@ function drawSpectrum(c, rf, compact) {
   const [g, W, H] = fit(c); const pad = compact ? 2 : 24, top = compact ? 2 : 18;
   g.fillStyle = "#040a0f"; g.fillRect(0, 0, W, H);
   const n = rf.row.length; if (!n) return;
+  fitRfScale(rf);
   const X = i => pad + (W - pad - 4) * i / (n - 1), Y = v => top + (H - top - (compact ? 2 : 16)) * (1 - (v - DBMIN) / (DBMAX - DBMIN));
   const F = f => pad + (W - pad - 4) * (f - rf.f_start) / (rf.f_stop - rf.f_start);
   if (!compact) {
@@ -548,7 +561,8 @@ function drawSpectrum(c, rf, compact) {
     });
     g.strokeStyle = "#0f2130"; g.fillStyle = "#3c5366";
     for (let v = DBMIN; v <= DBMAX; v += 10) { g.beginPath(); g.moveTo(pad, Y(v)); g.lineTo(W, Y(v)); g.stroke(); g.fillText(v, 0, Y(v) + 3); }
-    for (let f = Math.ceil(rf.f_start / 100) * 100; f < rf.f_stop; f += 100) g.fillText(f, F(f) - 8, H - 4);
+    const span = rf.f_stop - rf.f_start, fstep = [1, 2, 5, 10, 20, 50, 100, 200].find(x => span / x <= 12) || 500;
+    for (let f = Math.ceil(rf.f_start / fstep) * fstep; f < rf.f_stop; f += fstep) g.fillText(f, F(f) - 8, H - 4);
   }
   if (rf.threshold.length) {
     g.strokeStyle = "rgba(255,176,32,.5)"; g.setLineDash([4, 3]); g.beginPath();
@@ -563,7 +577,7 @@ function drawSpectrum(c, rf, compact) {
     const i = Math.round((c._hover - pad) / (W - pad - 4) * (n - 1));
     if (i >= 0 && i < n) { const f = rf.f_start + (rf.f_stop - rf.f_start) * i / (n - 1);
       g.strokeStyle = "rgba(255,255,255,.3)"; g.beginPath(); g.moveTo(X(i), top); g.lineTo(X(i), H - 16); g.stroke();
-      g.fillStyle = "#d3e4ef"; g.font = "11px Consolas"; g.fillText(`${fx(f, 1)} MHz  ${fx(rf.row[i], 1)} dBm`, Math.min(X(i) + 6, W - 170), Y(rf.row[i]) - 6); }
+      g.fillStyle = "#d3e4ef"; g.font = "11px Consolas"; g.fillText(`${fx(f, 1)} MHz  ${fx(rf.row[i], 1)} dB`, Math.min(X(i) + 6, W - 170), Y(rf.row[i]) - 6); }
   }
 }
 const rfRows = [];
@@ -611,7 +625,7 @@ function renderSensors() {
       <td>${fx(a.track, 0)}</td><td>${fx(s.az, 1)}</td><td>${fx(s.el, 1)}</td><td>${fx(s.range_m / 1000, 1)}</td></tr>`;
   }).join("");
   $("#rfStatus").textContent = `${S.rf.status} · ${fx(S.rf.f_start, 0)}–${fx(S.rf.f_stop, 0)} MHz · TRIGGER +${S.rf.trigger_db} dB`;
-  $("#rfPeak").textContent = `PEAK ${S.rf.peak.f_mhz} MHz ${S.rf.peak.dbm} dBm · SWEEP ${S.rf.sweeps}`;
+  $("#rfPeak").textContent = `PEAK ${S.rf.peak.f_mhz} MHz ${S.rf.peak.dbm} dB · SWEEP ${S.rf.sweeps}`;
 }
 
 // ---------------------------------------------------------------- header, log
@@ -872,6 +886,7 @@ function render() {
   if (view === "events") renderEvents();
   if (S.rf.sweeps !== lastSweep) {
     lastSweep = S.rf.sweeps;
+    if (S.rf.row.length) fitRfScale(S.rf);
     rfRows.push(S.rf.row); if (rfRows.length > 400) rfRows.shift();
     if (view === "ops") pushWaterfall($("#wfMini"), S.rf.row, 2);
     if (view === "sensors") pushWaterfall($("#rfWf"), S.rf.row, 24);
