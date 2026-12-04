@@ -8,7 +8,7 @@ from collections import deque
 import cv2
 import numpy as np
 
-from . import geo, hud
+from . import geo, hud, osdclean
 from .detect import SkyDetector
 from .track import MultiTracker, TargetLock
 
@@ -112,6 +112,15 @@ class DAU(threading.Thread):
             if proc is None:
                 proc = cv2.resize(full, (self.W, self.H), interpolation=cv2.INTER_AREA)
                 self.native_res = (full.shape[1], full.shape[0])
+                fresh = True                           # decoded frames are fresh images only this thread reads
+            else:
+                fresh = False
+            hide = self.cam.get("hide_text")
+            if hide:                                   # text the camera burns in and will not switch off
+                proc = osdclean.clean(proc, hide, inplace=fresh)
+                # the full-size frame only goes to the recorder: clean it only while recording
+                if full is not None and getattr(self.mission, "recorder", None):
+                    full = osdclean.clean(full, hide, inplace=fresh)
             try:
                 self._process(ts, proc, full if full is not None else proc, meta)
             except Exception:

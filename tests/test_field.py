@@ -384,6 +384,26 @@ class SunAlignment(unittest.TestCase):
         self.assertTrue(any("ignored" in p["msg"] for p in cal.progress), cal.progress)   # the roof was seen
 
 
+class CameraText(unittest.TestCase):
+    def test_burnt_in_text_is_painted_out_and_nothing_else_changes(self):
+        from ufodap import osdclean
+        rng = np.random.default_rng(6)
+        for w, h in ((1280, 720), (2560, 1440)):
+            sky = np.clip(rng.normal(120, 3, (h, w, 3)), 0, 255).astype(np.uint8)
+            img = sky.copy()
+            cv2.putText(img, "PTZ initializing...", (int(0.76 * w), int(0.87 * h)), cv2.FONT_HERSHEY_SIMPLEX,
+                        w / 1000, (255, 255, 255), max(1, w // 600), cv2.LINE_AA)
+            cv2.circle(img, (w // 3, h // 3), 4, (255, 255, 255), -1)            # a light elsewhere: kept
+            out = osdclean.clean(img, [[0.75, 0.81, 0.99, 0.90]])
+            area = (slice(int(0.81 * h), int(0.90 * h)), slice(int(0.75 * w), int(0.99 * w)))
+            self.assertGreater(int(img[area].max()), 240)
+            self.assertLess(int(out[area].max()), 150)                           # text gone
+            self.assertLess(float(np.abs(out[area].astype(float) - sky[area]).mean()), 3.0)
+            self.assertEqual(int(out[h // 3, w // 3].min()), 255)                # outside the area: untouched
+            self.assertGreater(int(img[area].max()), 240)                        # the camera's frame not modified
+        self.assertIs(osdclean.clean(sky, []), sky)
+
+
 class SensorUnit(unittest.TestCase):
     """Reply layout as sent by a real unit (values shortened)."""
     SENSORS = {"available": True, "time": "11-19-26 11:36:56 UTC  Satellites: 04", "triggered": False,
