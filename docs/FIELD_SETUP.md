@@ -155,3 +155,18 @@ on the first real session.
 | Video delay default (0.3 s) | Real value depends on codec settings and network | Calibration measures it |
 | RF sweep on a real dongle | Tested with a stand-in dongle only; levels are uncalibrated and a full 24–1700 MHz sweep takes several seconds | RF status line shows seconds per sweep |
 | Built-in aircraft decoder | Checked against published reference messages and synthetic radio signals, not yet a live antenna | ADS-B status line shows messages per second; ONLINE or BOTH is the fallback |
+
+## 9. The camera's sensor unit (Raspberry Pi)
+
+The box mounted with the camera holds a GPS receiver, a magnetometer and motion sensors, and usually its own
+RTL-SDR. UFO DAP reads it directly over the camera network (port 1500, no login).
+
+- Needs three Python packages on the PC: `pip install pyzmq msgpack msgpack-numpy`.
+- Setup → Sensors: press **FIND** next to *Camera sensor unit* (or type its address), then choose
+  **SENSOR UNIT** for the sensor package and/or the RF spectrum.
+- Setup → Location: **USE SENSOR UNIT GPS** fills in the site position once the unit has a fix. It needs a clear
+  view of the sky for a few minutes after power-up; until then it reports "no GPS fix".
+- The unit's radio covers about 6 MHz a second. Pick the band to watch: 100 MHz wide is one look every ~17 s,
+  20 MHz every ~3 s. A full 24-1700 MHz sweep takes about five minutes and is not useful for alerts.
+- Only one program can read the unit at a time. Close Mission Control while UFO DAP is using it.
+- If nothing answers, the unit's own program is not running: power-cycle it and wait a minute or two.

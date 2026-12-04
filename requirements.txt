@@ -4,3 +4,7 @@ opencv-python>=4.8
 #   sgp4       - names satellites (pip install sgp4)
 #   pyserial   - serial sensor package
 # not Python: rtlsdr.dll + libusb-1.0.dll in tools/ (see docs/FIELD_SETUP.md)
+# optional: the camera's Raspberry Pi sensor unit (GPS, magnetometer, motion, SDR) - see ufodap/msdau.py
+pyzmq
+msgpack
+msgpack-numpy

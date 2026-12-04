@@ -15,7 +15,7 @@ import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import config as cfgmod
+from . import config as cfgmod, msdau
 from . import discovery, notify, sdr, submission
 from .recorder import _redact
 
@@ -26,7 +26,7 @@ mimetypes.add_type("video/mp4", ".mp4")
 
 LIVE_SECTIONS = ("detect", "track", "follow", "record", "adsb", "rf", "sensors", "sim", "catalog", "satellites",
                  "notify")
-SETUP_SECTIONS = LIVE_SECTIONS + ("weather", "remote")
+SETUP_SECTIONS = LIVE_SECTIONS + ("weather", "remote", "msdau")
 LOCAL = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 SECRET = secrets.token_bytes(16)   # remote sign-ins last until UFO DAP restarts
 LOGIN_TRIES = {}
@@ -253,6 +253,8 @@ def make_handler(app):
                     return self._json(self._set_config(body))
                 if path == "/api/discover":
                     return self._json(discovery.discover())
+                if path == "/api/msdau/scan":
+                    return self._json({"ok": True, "hosts": msdau.scan(discovery.local_ipv4())})
                 if path == "/api/dongles":
                     return self._json(sdr.list_dongles())
                 if path == "/api/rehearsal":

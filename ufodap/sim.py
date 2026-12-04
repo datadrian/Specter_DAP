@@ -63,7 +63,7 @@ class SimWorld:
         phi = rs.uniform(0, 2 * math.pi, n)
         rxy = np.sqrt(1 - z * z)
         self.star_dirs = np.stack([rxy * np.sin(phi), rxy * np.cos(phi), z], axis=1)
-        mag = np.clip(6.5 - rs.exponential(1.3, n), 3.0, 6.5)   # the faint background; bright ones are real
+        mag = np.clip(6.5 - rs.exponential(1.3, n), -1.0, 6.5)  # many faint, few bright
         # Low-light camera response: compresses the magnitude range so faint stars show.
         self.star_bright = np.clip(255 * 10 ** (-0.22 * (mag - 1.0)), 0, 255).astype(np.float32)
         keep = self.star_bright > 14
@@ -80,6 +80,7 @@ class SimWorld:
             self._real = (np.vstack([self.star_dirs] + dirs) if dirs else self.star_dirs,
                           np.concatenate([self.star_bright, np.array(bright, np.float32)]))
             self._real_t = now
+            self._n_bg = len(self.star_bright)
         return self._real
 
     # ----------------------------------------------------------------- spawns
@@ -406,6 +407,11 @@ class SimCameraSource(threading.Thread):
             if vis.any():
                 xi, yi = px[vis].astype(int), py[vis].astype(int)
                 b = star_bright[vis] * (0.93 + 0.07 * np.random.random(vis.sum()))
+                # The real bright stars and planets are drawn fatter than the invented background, as a
+                # camera shows them, so they stand out by total light and not only by peak.
+                for k in np.nonzero(np.nonzero(vis)[0] >= self.world._n_bg)[0]:
+                    v = float(b[k])
+                    cv2.circle(img, (int(xi[k]), int(yi[k])), 2, (v * 0.95, v * 0.97, v), -1, cv2.LINE_AA)
                 b = b.astype(np.float32)
                 col = np.stack([b * 0.95, b * 0.97, b], 1)
                 cur = img[yi, xi].astype(np.float32)

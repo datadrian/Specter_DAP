@@ -27,6 +27,7 @@ from .dau import DAU
 from .onvif import OnvifPTZ
 from .recorder import EventRecorder, RawSegmentBuffer, utc_iso
 from .rf import RFScanner
+from . import msdau
 from .sensors import EnvSensors, Weather, moon_azel, sun_azel
 from .sim import SimCameraSource, SimPTZ, SimWorld
 from .sources import RTSPSource, rtsp_url
@@ -98,6 +99,7 @@ class Mission:
         self.adsb = ADSBReceiver(cfg, self.ref, self.sites_enu, self.world)
         self.rf = RFScanner(cfg)
         self.sensors = EnvSensors(cfg)
+        msdau.link_for(cfg)               # so the unit's GPS can be read even when its sensors are not selected
         self.weather = Weather(cfg, a["lat"], a["lon"])
         self.daus = []
         W, H = cfg["processing"]["width"], cfg["processing"]["height"]
@@ -891,6 +893,7 @@ class Mission:
             "tri": tri,
             "rf": self.rf.snapshot(),
             "sensors": self.sensors.snapshot(),
+            "msdau": msdau.snapshot_for(self.cfg),
             "weather": {"status": self.weather.status, **self.weather.current},
             "sky": {"sun": {"az": round(saz, 2), "el": round(sel, 2)},
                     "moon": {"az": round(maz, 2), "el": round(mel, 2), "illum": round(ill, 2)},

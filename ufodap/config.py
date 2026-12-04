@@ -150,9 +150,12 @@ DEFAULT = {
         "match_deg": 1.5,
     },
     "rf": {
-        # "sim", "rtl_power" (needs rtl_power on PATH and an RTL-SDR), or "off"
+        # "sim", "rtl_power" (an RTL-SDR on this PC), "msdau" (the SDR in the camera's sensor unit), or "off"
         "source": "sim",
         "device_index": 0,
+        # Band the sensor unit's SDR watches. It covers about 6 MHz a second: 100 MHz wide = one look every ~17 s.
+        "msdau_start_mhz": 400.0,
+        "msdau_stop_mhz": 500.0,
         "f_start_mhz": 24.0,
         "f_stop_mhz": 1700.0,
         "bins": 400,
@@ -161,8 +164,10 @@ DEFAULT = {
         "trigger_db": 15.0,
         "trigger_records": False,
     },
+    # The Raspberry Pi sensor unit mounted with a camera (GPS, magnetometer, motion, SDR). See msdau.py.
+    "msdau": {"host": "", "port": 1500},
     "sensors": {
-        # "sim", "serial" (JSON lines from a microcontroller), or "off"
+        # "sim", "serial" (JSON lines from a microcontroller), "msdau" (the camera's sensor unit), or "off"
         "source": "sim",
         "serial_port": "",
         "baud": 115200,

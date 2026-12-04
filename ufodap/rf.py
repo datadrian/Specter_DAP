@@ -24,11 +24,36 @@ BANDS = [
 ]
 
 
+def bin_spectrum(f_mhz, p_db, grid):
+    """Peak power in each cell of grid (MHz). None unless the sweep covers most of the grid (a stale sweep
+    from a previous band setting does not)."""
+    f, p = np.asarray(f_mhz, float), np.asarray(p_db, float)
+    if f.size < 8:
+        return None
+    step = grid[1] - grid[0]
+    idx = np.round((f - grid[0]) / step).astype(int)
+    ok = (idx >= 0) & (idx < grid.size)
+    if ok.sum() < 8:
+        return None
+    row = np.full(grid.size, -np.inf)
+    np.maximum.at(row, idx[ok], p[ok])
+    have = np.isfinite(row)
+    if have.mean() < 0.8:
+        return None
+    row[~have] = np.interp(grid[~have], grid[have], row[have])
+    return row
+
+
 class RFScanner(threading.Thread):
     def __init__(self, cfg):
         super().__init__(daemon=True, name="rf")
         self.c = cfg["rf"]
-        self.freqs = np.linspace(self.c["f_start_mhz"], self.c["f_stop_mhz"], self.c["bins"])
+        self.cfg = cfg
+        if self.c["source"] == "msdau":       # the sensor unit's SDR watches its own, narrower band
+            self.freqs = np.linspace(self.c.get("msdau_start_mhz", 400.0), self.c.get("msdau_stop_mhz", 500.0),
+                                     self.c["bins"])
+        else:
+            self.freqs = np.linspace(self.c["f_start_mhz"], self.c["f_stop_mhz"], self.c["bins"])
         self.row = np.full(self.c["bins"], -100.0)
         self.baseline = None
         self.envelope = None
@@ -194,6 +219,9 @@ class RFScanner(threading.Thread):
         if src == "off":
             self.status = "off"
             return
+        if src == "msdau":
+            self._msdau()
+            return
         if src == "rtl_power":
             # A real receiver was asked for: never substitute simulated data for it.
             while self.running:
@@ -211,6 +239,33 @@ class RFScanner(threading.Thread):
         while self.running:
             self._ingest(self._sim_sweep())
             time.sleep(self.c["interval_s"])
+
+    def _msdau(self):
+        """Spectrum from the SDR inside the camera's sensor unit (see msdau.py)."""
+        from . import msdau
+        link = msdau.link_for(self.cfg)
+        if link is None:
+            self.status = "NO RECEIVER (sensor unit address not set)"
+            return
+        f0, f1 = float(self.freqs[0]), float(self.freqs[-1])
+        link.set_rf(f0, f1, self.c.get("gain_db", 40))
+        last = None
+        while self.running:
+            r = link.latest
+            if not link.connected or r is None:
+                self.status = f"NO RECEIVER ({link.status})"
+            elif not r["sdr"]:
+                self.status = "NO RECEIVER (no SDR plugged into the sensor unit)"
+            elif r["sweep"] != last:
+                last = r["sweep"]
+                row = bin_spectrum(r["freqs_mhz"], r["power_db"], self.freqs)
+                if row is None:
+                    self.status = f"SENSOR UNIT SDR retuning to {f0:.0f}-{f1:.0f} MHz"
+                else:
+                    self._ingest(row)
+                    self.status = (f"SENSOR UNIT SDR {f0:.0f}-{f1:.0f} MHz"
+                                   + (f", {link.sweep_s:.0f} s per sweep" if link.sweep_s else ""))
+            time.sleep(0.25)
 
     def _ingest(self, row):
         now = time.time()

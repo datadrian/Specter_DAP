@@ -26,6 +26,8 @@ class EnvSensors(threading.Thread):
     def __init__(self, cfg):
         super().__init__(daemon=True, name="sensors")
         self.c = cfg["sensors"]
+        self.cfg = cfg
+        self.fields = FIELDS
         self.lock = threading.Lock()
         self.history = deque(maxlen=900)
         self.latest = {}
@@ -42,6 +44,9 @@ class EnvSensors(threading.Thread):
         if src == "off":
             self.status = "off"
             return
+        if src == "msdau":
+            self._msdau_loop()
+            return  # a real sensor unit was asked for: never substitute simulated readings
         if src == "serial" and self.c.get("serial_port"):
             try:
                 self._serial_loop()
@@ -57,6 +62,23 @@ class EnvSensors(threading.Thread):
         while self.running:
             self._ingest(self._sim())
             time.sleep(self.c["interval_s"])
+
+    def _msdau_loop(self):
+        from . import msdau
+        self.fields = msdau.FIELDS
+        link = msdau.link_for(self.cfg)
+        if link is None:
+            self.status = "NO SENSORS (sensor unit address not set)"
+            return
+        seen = 0
+        while self.running:
+            if link.connected and link.replies != seen and link.latest:
+                seen = link.replies
+                self._ingest(dict(link.latest["sensors"]))
+                self.status = f"SENSOR UNIT {link.host}" + ("" if link.latest["gps"]["fix"] else " · no GPS fix")
+            elif not link.connected:
+                self.status = f"NO SENSORS ({link.status})"
+            time.sleep(0.25)
 
     def _serial_loop(self):
         import serial  # pyserial, optional
@@ -123,8 +145,8 @@ class EnvSensors(threading.Thread):
             hist = list(self.history)[-n:]
             return {
                 "status": self.status, "latest": self.latest, "active": self.active_trigger,
-                "triggers": list(self.triggers)[-6:], "fields": FIELDS, "thresholds": self.c["triggers"],
-                "series": {k: [round(h[1].get(k, 0), 3) for h in hist] for k, _, _ in FIELDS},
+                "triggers": list(self.triggers)[-6:], "fields": self.fields, "thresholds": self.c["triggers"],
+                "series": {k: [round(h[1].get(k, 0), 3) for h in hist] for k, _, _ in self.fields},
             }
 
     def rows_since(self, t0):

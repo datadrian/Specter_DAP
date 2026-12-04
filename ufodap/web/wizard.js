@@ -58,6 +58,7 @@ async function openWizard() {
       adsb_dev: cfg.adsb.device_index, rf_dev: cfg.rf.device_index, sat: cfg.satellites.source,
       topic: cfg.notify.ntfy_topic, n_unid: cfg.notify.unidentified, n_event: cfg.notify.event, n_session: cfg.notify.session,
       remote_on: cfg.remote.enabled, pin: cfg.remote.pin, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
+      msdau_host: (cfg.msdau || {}).host || "", rf_f0: cfg.rf.msdau_start_mhz ?? 400, rf_f1: cfg.rf.msdau_stop_mhz ?? 500,
       weather: cfg.weather.source, pre: cfg.record.pre_s, post: cfg.record.post_s,
       sens: cfg.detect.k_sigma >= 5.5 ? "low" : cfg.detect.k_sigma <= 4.5 ? "high" : "normal",
       release: cfg.follow.release_identified_s, rf_rec: cfg.rf.trigger_records, sens_rec: cfg.sensors.trigger_records,
@@ -93,7 +94,9 @@ function payload(finish = false) {
       rtsp_port: c.rtsp_port, onvif_port: c.onvif_port, path: c.path, profile: c.profile, name: c.name, model: c.model })),
     modules: {
       adsb: { source: W.mod.adsb, url: W.mod.adsb_url, device_index: +W.mod.adsb_dev || 0 },
-      rf: { source: W.mod.rf, trigger_records: W.mod.rf_rec, device_index: +W.mod.rf_dev || 0 },
+      rf: { source: W.mod.rf, trigger_records: W.mod.rf_rec, device_index: +W.mod.rf_dev || 0,
+        msdau_start_mhz: Math.min(+W.mod.rf_f0, +W.mod.rf_f1) || 400, msdau_stop_mhz: Math.max(+W.mod.rf_f0, +W.mod.rf_f1) || 500 },
+      msdau: { host: (W.mod.msdau_host || "").trim() },
       satellites: { source: W.mod.sat },
       notify: { ntfy_topic: (W.mod.topic || "").trim(), unidentified: W.mod.n_unid, event: W.mod.n_event, session: W.mod.n_session },
       remote: { enabled: W.mod.remote_on, pin: String(W.mod.pin || "").trim() },
@@ -320,6 +323,7 @@ function stepGps() {
         <div class="row"><div><label>CAMERA HEIGHT ABOVE GROUND (M)</label><input type="number" step="0.1" data-w="sites.${sid}.mount"></div>
           <div style="display:flex;align-items:flex-end;gap:6px"><button class="btn" data-elev="${sid}" title="Looks up ground height at these coordinates on api.open-meteo.com">LOOK UP GROUND HEIGHT</button></div></div>
         <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap">
+          <button class="btn" data-msgps="${sid}" title="Reads the GPS receiver in the sensor unit mounted with the camera">⌖ USE SENSOR UNIT GPS</button>
           <button class="btn" data-here="${sid}">◎ USE THIS PC'S LOCATION</button>
           ${ok ? `<a class="btn" target="_blank" href="https://www.openstreetmap.org/?mlat=${s.lat}&mlon=${s.lon}#map=17/${s.lat}/${s.lon}">VIEW ON MAP ↗</a>` : ""}
         </div>
@@ -340,6 +344,16 @@ function stepGps() {
     const s = W.sites[b.dataset.paste], ll = parseLatLon(s.paste || "");
     if (!ll || !validLL(ll)) return flash(b.dataset.paste, "Couldn't read that. Try: 36.12345, -115.12345");
     s.lat = +ll.lat.toFixed(6); s.lon = +ll.lon.toFixed(6); s.msg = "Coordinates set from paste."; s.paste = ""; wizRender();
+  });
+  $$("[data-msgps]").forEach(b => b.onclick = () => {
+    const sid = b.dataset.msgps, u = S.msdau || {};
+    if (!u.host) return flash(sid, "No sensor unit is set up yet. Add its address in the Sensors step (FIND finds it), apply, then come back.");
+    if (!u.connected) return flash(sid, `Sensor unit ${u.host}: ${u.status}.`);
+    if (!u.gps || !u.gps.fix) return flash(sid, "The sensor unit is online but its GPS has no fix yet. It needs a clear view of the sky for a few minutes.");
+    const s = W.sites[sid]; s.lat = +u.gps.lat.toFixed(6); s.lon = +u.gps.lon.toFixed(6);
+    if (u.gps.alt_m) s.alt_m = +u.gps.alt_m.toFixed(1);
+    s.msg = `Set from the sensor unit's GPS (${u.host}).`;
+    wizRender();
   });
   $$("[data-here]").forEach(b => b.onclick = () => {
     const sid = b.dataset.here;
@@ -531,6 +545,11 @@ function stepSensors() {
   $("#wizBody").innerHTML = `<div class="wcol wide">
     <h2>Sensors and recording</h2>
     <p class="lead">Extra sensors help explain what the cameras see. Anything you don't have can stay on Simulated for rehearsal, or Off.</p>
+    <div class="srow"><div><b>CAMERA SENSOR UNIT</b><span>The Raspberry Pi box mounted with the camera: GPS, magnetometer, motion sensors and its own radio. Choose SENSOR UNIT below for the parts you want from it. Close Mission Control first: only one program can read the unit.</span></div>
+      <div><div class="form"><div class="row" style="max-width:420px;align-items:end">
+        <div><label>UNIT ADDRESS</label><input data-w="mod.msdau_host" placeholder="192.168.1.145"></div>
+        <div><button class="btn" id="msdauFind">FIND</button></div></div></div>
+        <div class="dim" style="font-size:11px" id="msdauMsg">${S.msdau && S.msdau.host ? esc(S.msdau.host + ": " + S.msdau.status) : ""}</div></div></div>
     <div class="slist">
       ${row("AIRCRAFT (ADS-B)", "Identifies airliners and planes so they're ruled out automatically.", seg("adsb", [["sim", "SIMULATED"], ["receiver", "SDR DONGLE"], ["online", "ONLINE"], ["hybrid", "BOTH"], ["off", "OFF"]]),
         (["receiver", "hybrid"].includes(W.mod.adsb) ? `<div class="form" style="margin-top:6px"><div class="row" style="max-width:420px;align-items:end">
@@ -538,10 +557,14 @@ function stepSensors() {
             <div><button class="btn" id="dongleBtn">DETECT DONGLES</button></div></div></div>
           <div class="dim" style="font-size:11px;margin-top:4px">Your own 1090 MHz antenna: works with no internet and sees aircraft the moment they transmit. The decoder is built in — nothing else to install.</div>${dongleHtml()}` : "")
         + (["online", "hybrid"].includes(W.mod.adsb) ? `<div class="dim" style="font-size:11px;margin-top:4px">Free community feed (adsb.lol, backup airplanes.live) — no account or API key. Sends this site's position rounded to about 1 km. A few seconds behind real time.</div>` : ""))}
-      ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "SDR DONGLE"], ["off", "OFF"]]),
+      ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "SDR DONGLE"], ["msdau", "SENSOR UNIT"], ["off", "OFF"]]),
+        (W.mod.rf === "msdau" ? `<div class="form" style="margin-top:6px"><div class="row" style="max-width:420px">
+            <div><label>WATCH FROM (MHz)</label><input type="number" min="24" max="1700" data-w="mod.rf_f0"></div>
+            <div><label>TO (MHz)</label><input type="number" min="24" max="1700" data-w="mod.rf_f1"></div></div>
+            <div class="dim" style="font-size:11px">The unit's radio covers about 6 MHz a second: 100 MHz wide is one look every ~17 s, 20 MHz every ~3 s.</div></div>` : "") +
         (W.mod.rf === "rtl_power" ? `<div class="form" style="margin-top:6px;max-width:200px"><label>RF DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.rf_dev"></div>` : "")
         + `<label class="chk"><input type="checkbox" data-w="mod.rf_rec"> An RF anomaly starts a recording</label>`)}
-      ${row("SENSOR PACKAGE", "Magnetometer, EMF, radiation, temperature from a USB microcontroller.", seg("sensors", [["sim", "SIMULATED"], ["serial", "USB / SERIAL"], ["off", "OFF"]]),
+      ${row("SENSOR PACKAGE", "Magnetometer, EMF, radiation, temperature from a USB microcontroller.", seg("sensors", [["sim", "SIMULATED"], ["msdau", "SENSOR UNIT"], ["serial", "USB / SERIAL"], ["off", "OFF"]]),
         (W.mod.sensors === "serial" ? `<div class="form" style="margin-top:6px"><label>COM PORT</label><input data-w="mod.serial" placeholder="COM3"></div>` : "")
         + `<label class="chk"><input type="checkbox" data-w="mod.sens_rec"> A sensor anomaly starts a recording</label>`)}
       ${row("WEATHER", "Cloud, wind and visibility, saved with every event.", seg("weather", [["sim", "SIMULATED"], ["open-meteo", "ONLINE"]]),
@@ -557,6 +580,12 @@ function stepSensors() {
     </div></div>`;
   bind($("#wizBody"));
   $$("[data-seg]").forEach(b => b.onclick = () => { W.mod[b.dataset.seg] = b.dataset.v; wizRender(); });
+  $("#msdauFind").onclick = async () => {
+    $("#msdauMsg").textContent = "Looking on the local networks…";
+    const r = await (await fetch("/api/msdau/scan", { method: "POST", body: "{}" })).json();
+    if (r.hosts && r.hosts.length) { W.mod.msdau_host = r.hosts[0]; wizRender(); toast("Sensor unit found at " + r.hosts.join(", ")); }
+    else $("#msdauMsg").textContent = "No sensor unit answered. Check it has power and is on the camera network.";
+  };
   const db = $("#dongleBtn");
   if (db) db.onclick = async () => { db.disabled = true; db.textContent = "LOOKING…"; W.dongles = await post("/api/dongles", {}); wizRender(); };
 }
@@ -608,7 +637,7 @@ function stepRemote() {
 async function stepReview() {
   const cams = usedCams();
   const line = (k, v) => `<div class="rv"><small>${k}</small><span>${v}</span></div>`;
-  const srcName = { sim: "Simulated", receiver: "SDR dongle", online: "Online", hybrid: "SDR dongle + online", celestrak: "On", rtl_power: "RTL-SDR", serial: "USB/serial", off: "Off", "open-meteo": "Online" };
+  const srcName = { sim: "Simulated", receiver: "SDR dongle", online: "Online", hybrid: "SDR dongle + online", celestrak: "On", rtl_power: "RTL-SDR", msdau: "Sensor unit", serial: "USB/serial", off: "Off", "open-meteo": "Online" };
   $("#wizBody").innerHTML = `<div class="wcol wide">
     <h2>Ready to go</h2>
     <p class="lead">Check the summary. When you finish, the main screen opens in <b>STANDBY</b> — nothing records until you press the big <b>GO LIVE</b> button.</p>

@@ -287,6 +287,53 @@ class StarAlignment(unittest.TestCase):
             self.assertAlmostEqual(gy, y, delta=0.3)
 
 
+class SensorUnit(unittest.TestCase):
+    """Reply layout as sent by a real unit (values shortened)."""
+    SENSORS = {"available": True, "time": "11-19-26 11:36:56 UTC  Satellites: 04", "triggered": False,
+               "latitude": 33.26001, "longitude": -116.39558, "altitude": 232.3, "humidity": 45.3,
+               "temperature": 27.2, "pressure": 29.106, "orientation": {"roll": 91.9, "pitch": 358.7, "yaw": 66.9},
+               "compass": {"x": 3.0, "y": 4.0, "z": 12.0}, "gyro": {"x": 0.0, "y": 0.0, "z": 0.0},
+               "accelraw": {"x": 0.0, "y": 1.0, "z": 0.0}, "electromagnetic": 0.0}
+
+    def test_reads_gps_sensors_and_spectrum_from_a_reply(self):
+        import json
+        from ufodap import msdau
+        f = tuple(88e6 + 5000.0 * k for k in range(4000))
+        r = msdau.parse((7, json.dumps(self.SENSORS), 41, tuple(-30.0 for _ in f), f, True))
+        self.assertTrue(r["gps"]["fix"])
+        self.assertAlmostEqual(r["gps"]["lat"], 33.26001)
+        self.assertAlmostEqual(r["sensors"]["mag_total_ut"], 13.0)
+        self.assertAlmostEqual(r["sensors"]["accel_g"], 1.0)
+        self.assertAlmostEqual(r["sensors"]["pressure_hpa"], 985.6, delta=0.2)      # inHg converted
+        self.assertEqual((r["sweep"], r["sdr"], len(r["freqs_mhz"])), (41, True, 4000))
+        self.assertAlmostEqual(r["freqs_mhz"][0], 88.0)
+
+    def test_no_fix_is_not_a_position(self):
+        import json
+        from ufodap import msdau
+        d = dict(self.SENSORS, latitude=0, longitude=0, altitude=0, time="11-18-26 23:17:33 From CPU -- No GPS fix")
+        r = msdau.parse((1, json.dumps(d), 0, (), (), False))
+        self.assertFalse(r["gps"]["fix"])
+        self.assertFalse(r["sdr"])
+
+    def test_spectrum_is_binned_by_peak_and_stale_bands_are_refused(self):
+        from ufodap.rf import bin_spectrum
+        grid = np.linspace(88.0, 108.0, 400)
+        f = np.linspace(88.0, 108.0, 3943)
+        p = np.full(f.size, -30.0)
+        p[np.argmin(abs(f - 97.1))] = 5.0                                         # one narrow station
+        row = bin_spectrum(f, p, grid)
+        self.assertAlmostEqual(grid[int(np.argmax(row))], 97.1, delta=0.06)
+        self.assertEqual(float(row.max()), 5.0)
+        self.assertIsNone(bin_spectrum(np.linspace(400, 500, 3000), np.zeros(3000), grid))   # the previous band
+        self.assertIsNone(bin_spectrum(np.linspace(88, 94, 3000), np.zeros(3000), grid))     # only part of it
+
+    def test_no_address_means_no_link(self):
+        from ufodap import msdau
+        self.assertIsNone(msdau.link_for({"msdau": {"host": ""}}))
+        self.assertEqual(msdau.snapshot_for({"msdau": {"host": ""}})["status"], "not set")
+
+
 class DirectSweep(unittest.TestCase):
     """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
 
