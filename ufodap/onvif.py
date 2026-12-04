@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import threading
+from collections import deque
 import time
 import urllib.error
 import urllib.request
@@ -128,6 +129,9 @@ class OnvifPTZ:
         self.last_cmd_t = 0.0
         self.pending_abs = None
         self.pending_stop = False
+        self.hist = deque(maxlen=120)  # (t, az, el, zoom) from status polls, for looking up past poses
+        self.poll_ms = 0.0
+        self.errors = 0
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True, name="onvif-ptz")
         self.thread.start()
@@ -162,11 +166,15 @@ class OnvifPTZ:
                  self.profile)
 
     def _poll(self):
+        t0 = time.time()
         x, y, z, moving = self.client.ptz_status(self.profile)
+        t1 = time.time()
         az, el, zf = self.raw_to_deg(x, y, z)
         with self.lock:
             self.raw, self.az, self.el, self.zoom, self.moving = (x, y, z), az, el, zf, moving
-            self.t_status = time.time()
+            self.t_status = (t0 + t1) / 2  # the camera sampled its position mid-request
+            self.poll_ms = 0.8 * self.poll_ms + 0.2 * (t1 - t0) * 1000
+            self.hist.append((self.t_status, az, el, zf))
 
     def _loop(self):
         next_poll = 0.0
@@ -201,6 +209,7 @@ class OnvifPTZ:
                 time.sleep(0.04)
             except Exception as e:  # network errors: report and retry
                 self.ok, self.error = False, str(e)[:160]
+                self.errors += 1
                 log.warning("ONVIF error: %s", self.error)
                 time.sleep(2)
 
@@ -209,15 +218,27 @@ class OnvifPTZ:
         now = now or time.time()
         with self.lock:
             az, el, zf = self.az, self.el, self.zoom
-            # Extrapolate with the commanded rate since the last status poll.
-            dt = min(0.25, max(0.0, now - self.t_status))
-            if now < self.want_until:
+            h = self.hist
+            if len(h) >= 2 and now < h[-1][0]:
+                # A frame older than the newest status (video lags the head): interpolate the pose history.
+                for i in range(len(h) - 1, 0, -1):
+                    if h[i - 1][0] <= now or i == 1:
+                        (t0, a0, e0, z0), (t1, a1, e1, z1) = h[i - 1], h[i]
+                        f = max(0.0, min(1.0, (now - t0) / max(1e-6, t1 - t0)))
+                        az, el, zf = a0 + geo.wrap180(a1 - a0) * f, e0 + (e1 - e0) * f, z0 + (z1 - z0) * f
+                        break
+                dt = 0.0
+            else:
+                # Extrapolate with the commanded rate since the last status poll.
+                dt = min(0.25, max(0.0, now - self.t_status))
+            if dt and now < self.want_until:
                 vx, vy, _ = self.want
                 az += self._v_to_rate(vx, "pan") * dt
                 el += self._v_to_rate(vy, "tilt") * dt
-            return {"az": az % 360.0, "el": el, "zoom": zf, "hfov": geo.hfov_for_zoom(self.hfov_wide, zf),
-                    "moving": self.moving or now - self.last_cmd_t < 0.6,
-                    "cmd_active": now - self.last_cmd_t < 0.6, "ok": self.ok, "raw": self.raw, "t": self.t_status}
+            return {"az": az % 360.0, "el": el, "zoom": zf, "hfov": geo.hfov_from_cfg(self.p, zf),
+                    "moving": self.moving or time.time() - self.last_cmd_t < 0.6,
+                    "cmd_active": time.time() - self.last_cmd_t < 0.6, "ok": self.ok, "raw": self.raw,
+                    "t": self.t_status}
 
     pose = status
 

@@ -95,15 +95,19 @@ class RFScanner(threading.Thread):
 
     # -------------------------------------------------------------- rtl_power
     def _rtl_power(self):
-        exe = shutil.which("rtl_power")
+        from . import sdr
+        exe = sdr.find_tool("rtl_power")
         if not exe:
-            self.status = "rtl_power not found"
+            self.status = "NO SDR (rtl_power not found - see docs/FIELD_SETUP.md)"
             return False
         step = (self.c["f_stop_mhz"] - self.c["f_start_mhz"]) / self.c["bins"]
         cmd = [exe, "-f", f"{self.c['f_start_mhz']}M:{self.c['f_stop_mhz']}M:{step:.3f}M",
-               "-i", str(max(1, int(self.c["interval_s"]))), "-g", str(self.c["gain_db"]), "-"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        self.status = "LIVE RTL-SDR"
+               "-i", str(max(1, int(self.c["interval_s"]))), "-g", str(self.c["gain_db"]), "-d", str(int(self.c.get("device_index", 0))), "-"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                creationflags=sdr.NO_WINDOW)
+        self.proc = proc
+        self.status = f"LIVE RTL-SDR (dongle {int(self.c.get('device_index', 0))})"
+        got = False
         fx, px, last_low = [], [], None
         for line in proc.stdout:
             if not self.running:
@@ -114,12 +118,15 @@ class RFScanner(threading.Thread):
             lo, step_hz = float(parts[2]), float(parts[4])
             vals = [float(v) for v in parts[6:] if v not in ("", "nan", "-nan")]
             if last_low is not None and lo < last_low and fx:
+                got = True
                 self._ingest(np.interp(self.freqs, np.array(fx) / 1e6, px))
                 fx, px = [], []
             last_low = lo
             fx += [lo + step_hz * (i + 0.5) for i in range(len(vals))]
             px += vals
         proc.terminate()
+        if self.running:
+            self.status = "NO SDR (rtl_power stopped - is the dongle plugged in and free?)" if not got                 else "SDR stopped (rtl_power exited)"
         return True
 
     # -------------------------------------------------------------- common
@@ -128,10 +135,16 @@ class RFScanner(threading.Thread):
         if src == "off":
             self.status = "off"
             return
-        if src == "rtl_power" and self._rtl_power():
-            return
         if src == "rtl_power":
-            log.warning("RF: %s; falling back to simulator", self.status)
+            # A real receiver was asked for: never substitute simulated data for it.
+            while self.running:
+                self._rtl_power()
+                log.warning("RF: %s", self.status)
+                for _ in range(100):
+                    if not self.running:
+                        return
+                    time.sleep(0.1)
+            return
         self.status = "SIM SDR"
         while self.running:
             self._ingest(self._sim_sweep())

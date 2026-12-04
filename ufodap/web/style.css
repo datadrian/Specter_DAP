@@ -376,3 +376,35 @@ header { gap: 12px; }
   .ws:not(.cur) span { display: none; }
   .wcams.two, .mcards, .review { grid-template-columns: 1fr; }
 }
+
+/* ---------- header tools, rehearsal, night, wall ---------- */
+.htools { display: flex; gap: 4px; flex: none; }
+.htools button { background: #08121b; border: 1px solid var(--line); color: var(--dim); font: 600 10px var(--mono); letter-spacing: 1px; padding: 5px 8px; border-radius: 3px; cursor: pointer; white-space: nowrap; }
+.htools button:hover { color: var(--text); border-color: var(--line2); }
+.htools button.on { color: var(--cyan); border-color: rgba(60,200,245,.5); }
+.rehpill { flex: none; padding: 5px 12px; border: 1px dashed var(--amber); color: var(--amber); font: 600 11px var(--mono); letter-spacing: 1px; border-radius: 3px; cursor: pointer; white-space: nowrap; }
+body.rehearsal #app { box-shadow: inset 0 0 0 2px rgba(255,176,32,.55); }
+body.flash #app::before { content: ""; position: fixed; inset: 0; border: 6px solid var(--red); pointer-events: none; z-index: 40; animation: flashb .4s steps(2) 4; }
+@keyframes flashb { 50% { opacity: 0; } }
+html.night { filter: sepia(1) saturate(7) hue-rotate(-42deg) brightness(.62) contrast(1.05); }
+html.wall #app { grid-template-columns: 0 1fr; }
+html.wall nav { visibility: hidden; overflow: hidden; padding: 0; border: 0; }
+html.wall .htools, html.wall #goBtn, html.wall .cam .ctrl, html.wall .cam .hint, html.wall #markBtn, html.wall #mapZoomOut, html.wall #mapZoomIn { display: none; }
+html.wall .cam .video img { pointer-events: none; }
+html.wall header { font-size: 110%; }
+a.btn { text-decoration: none; display: inline-flex; align-items: center; justify-content: center; text-align: center; }
+a.gobtn { text-decoration: none; display: inline-flex; align-items: center; }
+.evlist .ev.hasthumb { display: grid; grid-template-columns: 104px 1fr; column-gap: 8px; }
+.evlist .ev .evthumb { grid-row: 1 / 4; width: 104px; height: 59px; object-fit: cover; border: 1px solid var(--line2); border-radius: 2px; background: #000; }
+/* wizard: camera tools, calibration, dongles, alerts */
+.align select { background: #050c13; border: 1px solid var(--line2); color: var(--text); padding: 6px 8px; border-radius: 3px; font: 12px var(--mono); }
+.pflist.cal { max-height: 190px; overflow: auto; margin-bottom: 8px; font-size: 12px; }
+.pflist.cal .pf b { font: 11px var(--mono); color: var(--dim); min-width: 44px; }
+.calres { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 18px; margin: 6px 0 10px; }
+.dongles { margin-top: 6px; font: 12px var(--mono); display: grid; gap: 3px; }
+.howto { margin: 8px 0 8px 18px; padding: 0; color: var(--dim); font-size: 12px; line-height: 1.6; }
+.howto b { color: var(--text); }
+.urls { font-size: 15px; color: var(--cyan); margin-top: 4px; display: grid; gap: 2px; user-select: all; }
+.red { color: var(--red); } .amber { color: var(--amber); }
+.calres .rv { grid-template-columns: 150px 1fr; }
+.howto b { display: inline; }

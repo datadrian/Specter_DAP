@@ -189,6 +189,8 @@ class EventRecorder:
         self.tri_rows = []
         self.air_rows = []
         self.log = [(t_start, f"EVENT OPEN: {reason}")]
+        self.thumb = None      # best annotated frame of the target, chosen by the mission
+        self.last_jpeg = None
         self.lock = threading.Lock()
         with open(os.path.join(self.dir, "system_config.json"), "w", encoding="utf-8") as f:
             json.dump(_redact(cfg), f, indent=2)
@@ -212,6 +214,8 @@ class EventRecorder:
                 return
             if cam_id in self.writers:
                 self.writers[cam_id].push(ts, jpeg)
+            if self.last_jpeg is None or cam_id == next(iter(self.csvs)):
+                self.last_jpeg = jpeg
             self.csvs[cam_id].writerow(row)
             self.frame_counts[cam_id] += 1
             n = self.frame_counts[cam_id]
@@ -269,6 +273,16 @@ class EventRecorder:
                 buf.export(t0, self.t_end, os.path.join(self.dir, f"{cam_id}_raw.mp4"))
             except Exception:
                 log.exception("raw export")
+        try:
+            jpg = self.thumb or self.last_jpeg
+            if jpg:
+                img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                h, w = img.shape[:2]
+                cv2.imwrite(os.path.join(self.dir, "thumb.jpg"), cv2.resize(img, (480, int(480 * h / w)),
+                                                                            interpolation=cv2.INTER_AREA),
+                            [cv2.IMWRITE_JPEG_QUALITY, 82])
+        except Exception:
+            log.exception("thumbnail")
         tags = summary.get("tags", [])
         summary["files"] = sorted(os.path.relpath(p, self.dir).replace(os.sep, "/")
                                   for p in glob.glob(os.path.join(self.dir, "**", "*"), recursive=True)
@@ -329,11 +343,18 @@ class EventRecorder:
                     w.writerow([utc_iso(t), weather.status] + [d.get(k, "") for k in keys])
 
 
-def _redact(cfg):
+def _redact(cfg, deep=True):
+    """Copy of the config safe to store with recordings: no camera password, remote PIN or push topic.
+    deep=False keeps the PIN and topic (for the local operator's own settings screen)."""
     c = json.loads(json.dumps(cfg))
     for cam in c.get("cameras", []):
         if cam.get("rtsp", {}).get("password"):
             cam["rtsp"]["password"] = "****"
+    if deep:
+        if c.get("remote", {}).get("pin"):
+            c["remote"]["pin"] = "****"
+        if c.get("notify", {}).get("ntfy_topic"):
+            c["notify"]["ntfy_topic"] = "****"
     return c
 
 

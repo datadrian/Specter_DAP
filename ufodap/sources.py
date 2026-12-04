@@ -35,6 +35,8 @@ class RTSPSource(threading.Thread):
         self.fps_meas = 0.0
         self.native_res = (0, 0)
         self.error = ""
+        self.reconnects = 0
+        self.opened = 0
 
     def run(self):
         while self.running:
@@ -47,6 +49,8 @@ class RTSPSource(threading.Thread):
                 time.sleep(3)
                 continue
             self.connected, self.error = True, ""
+            self.opened += 1
+            self.reconnects = max(0, self.opened - 1)
             log.info("%s: streaming %s", self.name, self.label)
             t_fps, n_fps = time.time(), 0
             while self.running:

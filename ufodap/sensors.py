@@ -47,7 +47,12 @@ class EnvSensors(threading.Thread):
                 self._serial_loop()
                 return
             except Exception as e:
-                log.warning("serial sensors unavailable (%s); using simulator", e)
+                log.warning("serial sensors unavailable (%s)", e)
+                self.status = f"NO SENSORS ({str(e)[:50]})"
+            return  # a real sensor package was asked for: never substitute simulated readings
+        if src == "serial":
+            self.status = "NO SENSORS (no COM port set)"
+            return
         self.status = "SIM SENSOR PKG"
         while self.running:
             self._ingest(self._sim())
@@ -208,19 +213,6 @@ def sun_azel(t, lat, lon):
 
 
 def moon_azel(t, lat, lon):
-    """Low-precision lunar position (~1 deg) and illuminated fraction."""
-    d = _days(t)
-    L = math.radians((218.316 + 13.176396 * d) % 360)
-    M = math.radians((134.963 + 13.064993 * d) % 360)
-    F = math.radians((93.272 + 13.229350 * d) % 360)
-    lam = L + math.radians(6.289) * math.sin(M)
-    beta = math.radians(5.128) * math.sin(F)
-    e = math.radians(23.439)
-    ra = math.atan2(math.sin(lam) * math.cos(e) - math.tan(beta) * math.sin(e), math.cos(lam))
-    dec = math.asin(math.sin(beta) * math.cos(e) + math.cos(beta) * math.sin(e) * math.sin(lam))
-    az, el = _radec_to_azel(ra, dec, t, lat, lon)
-    g = math.radians((357.529 + 0.98560028 * d) % 360)
-    sun_lon = math.radians((280.459 + 0.98564736 * d) % 360 + 1.915 * math.sin(g))
-    elong = math.acos(max(-1, min(1, math.cos(beta) * math.cos(lam - sun_lon))))
-    illum = (1 - math.cos(elong)) / 2
-    return az, el, illum
+    """Topocentric Moon position (~0.3 deg) and illuminated fraction."""
+    from .astro import moon_azel as _moon
+    return _moon(t, lat, lon)

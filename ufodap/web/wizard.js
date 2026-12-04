@@ -1,9 +1,9 @@
 "use strict";
-/* UFO DAP setup wizard: project -> mode -> cameras -> GPS -> aim & align -> sensors -> review. */
+/* UFO DAP setup wizard: project -> mode -> cameras -> GPS -> aim & align -> sensors -> alerts & remote -> review. */
 
 const WSTEPS = [
   ["project", "PROJECT"], ["mode", "MODE"], ["cameras", "CAMERAS"], ["gps", "LOCATIONS"],
-  ["aim", "AIM & ALIGN"], ["sensors", "SENSORS & RECORDING"], ["review", "REVIEW"],
+  ["aim", "AIM & ALIGN"], ["sensors", "SENSORS & RECORDING"], ["remote", "ALERTS & REMOTE"], ["review", "REVIEW"],
 ];
 let W = null;  // wizard draft
 
@@ -54,14 +54,19 @@ async function openWizard() {
       profile: c.onvif.profile, model: c.model, probe: null, testing: false })),
     sites: Object.fromEntries(Object.entries(cfg.sites).map(([k, s]) => [k, { name: s.name, lat: s.lat, lon: s.lon, alt_m: s.alt_m, mount: 2, paste: "", msg: "" }])),
     mod: {
-      adsb: cfg.adsb.source, adsb_url: cfg.adsb.url, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
+      adsb: cfg.adsb.source === "dump1090" ? "receiver" : cfg.adsb.source, adsb_url: cfg.adsb.url,
+      adsb_dev: cfg.adsb.device_index, rf_dev: cfg.rf.device_index, sat: cfg.satellites.source,
+      topic: cfg.notify.ntfy_topic, n_unid: cfg.notify.unidentified, n_event: cfg.notify.event, n_session: cfg.notify.session,
+      remote_on: cfg.remote.enabled, pin: cfg.remote.pin, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
       weather: cfg.weather.source, pre: cfg.record.pre_s, post: cfg.record.post_s,
       sens: cfg.detect.k_sigma >= 5.5 ? "low" : cfg.detect.k_sigma <= 4.5 ? "high" : "normal",
       release: cfg.follow.release_identified_s, rf_rec: cfg.rf.trigger_records, sens_rec: cfg.sensors.trigger_records,
     },
-    found: null, scanning: false,
+    found: null, scanning: false, dongles: null, net: null,
   };
+  W.applied = JSON.stringify(payload(false));  // the engine is already running these settings
   $("#wiz").classList.add("on");
+  $$(".cam img").forEach(img => { img.src = ""; });  // main-screen video pauses behind the wizard
   document.body.classList.add("modal-open");
   $("#wizClose").style.display = sys.setup_done ? "" : "none";
   wizRender();
@@ -71,6 +76,7 @@ function closeWizard() {
   document.body.classList.toggle("modal-open", $("#goModal").classList.contains("on"));
   $("#wizBody").innerHTML = "";  // drops any live preview streams
   W = null;
+  $$(".cam img").forEach(img => { img.src = view === "ops" ? img.dataset.src : ""; });
 }
 $("#wizClose").onclick = closeWizard;
 
@@ -86,7 +92,11 @@ function payload(finish = false) {
     cameras: W.cams.map(c => ({ id: c.id, source: c.source, site: c.site, host: c.host, user: c.user, password: c.password,
       rtsp_port: c.rtsp_port, onvif_port: c.onvif_port, path: c.path, profile: c.profile, name: c.name, model: c.model })),
     modules: {
-      adsb: { source: W.mod.adsb, url: W.mod.adsb_url }, rf: { source: W.mod.rf, trigger_records: W.mod.rf_rec },
+      adsb: { source: W.mod.adsb, url: W.mod.adsb_url, device_index: +W.mod.adsb_dev || 0 },
+      rf: { source: W.mod.rf, trigger_records: W.mod.rf_rec, device_index: +W.mod.rf_dev || 0 },
+      satellites: { source: W.mod.sat },
+      notify: { ntfy_topic: (W.mod.topic || "").trim(), unidentified: W.mod.n_unid, event: W.mod.n_event, session: W.mod.n_session },
+      remote: { enabled: W.mod.remote_on, pin: String(W.mod.pin || "").trim() },
       sensors: { source: W.mod.sensors, serial_port: W.mod.serial, trigger_records: W.mod.sens_rec },
       weather: { source: W.mod.weather }, record: { pre_s: +W.mod.pre, post_s: +W.mod.post },
       detect: { k_sigma: sens }, follow: { release_identified_s: +W.mod.release },
@@ -118,7 +128,7 @@ function wizRender() {
   $("#wizBack").style.visibility = W.step ? "visible" : "hidden";
   $("#wizNext").textContent = W.step === WSTEPS.length - 1 ? "✓ FINISH SETUP" : "NEXT ▶";
   wizMsg("");
-  ({ project: stepProject, mode: stepMode, cameras: stepCameras, gps: stepGps, aim: stepAim, sensors: stepSensors, review: stepReview })[key]();
+  ({ project: stepProject, mode: stepMode, cameras: stepCameras, gps: stepGps, aim: stepAim, sensors: stepSensors, remote: stepRemote, review: stepReview })[key]();
 }
 async function go(i) {
   if (i > W.step) {
@@ -165,7 +175,16 @@ function validate(key) {
       if (!isFinite(s.alt_m)) return `Site ${sid}: enter an altitude.`;
     }
   }
+  if (key === "sensors" && ["receiver", "hybrid"].includes(W.mod.adsb) && W.mod.rf === "rtl_power" && +W.mod.adsb_dev === +W.mod.rf_dev)
+    return "ADS-B and the RF sweep are set to the same dongle. Each needs its own (for example 0 and 1).";
+  if (key === "remote" && W.mod.remote_on && !/^\d{4,8}$/.test(String(W.mod.pin || "").trim())) return "Remote view needs a PIN of 4 to 8 digits.";
   return "";
+}
+/** Open the wizard directly on one step (settings unchanged). */
+async function openWizardAt(key) {
+  await openWizard();
+  W.step = Math.max(0, WSTEPS.findIndex(s => s[0] === key));
+  wizRender();
 }
 
 // bind helper: inputs with data-w="path.to.value"
@@ -374,7 +393,7 @@ function stepAim() {
   const card = (d, i) => `<div class="wcam" style="--cc:${camColor(i)}" data-cam="${d.id}">
     <div class="wch"><b>${esc(d.name)}</b><span>${d.simulated ? "SIMULATOR" : esc(d.ptz_kind) + " PTZ"}</span>
       <span class="r tag ${d.connected ? "green" : "red"}">${d.connected ? "VIDEO OK" : "NO VIDEO"}</span></div>
-    <div class="aimvid"><img src="/stream/${d.id}.mjpg?fps=12&m=${S.mission_id}&w=1" alt=""></div>
+    <div class="aimvid"><img src="${streamUrl(d.id, 12)}&w=1" alt=""></div>
     <div class="aimctl">
       <div class="jog"><span></span><button class="btn" data-j="0,1">▲</button><span></span>
         <button class="btn" data-j="-1,0">◀</button><button class="btn" data-j="0,-1">▼</button><button class="btn" data-j="1,0">▶</button></div>
@@ -390,8 +409,25 @@ function stepAim() {
       <div class="arow"><button class="btn" data-align="moon" ${S.sky.moon.el < 3 ? "disabled" : ""}>ALIGN TO MOON <span class="dim">(az ${S.sky.moon.az.toFixed(1)}° el ${S.sky.moon.el.toFixed(1)}°)</span></button>
         <span class="dim">or a landmark at</span><input type="number" step="0.01" placeholder="az °" data-caz><input type="number" step="0.01" placeholder="el °" data-cel>
         <button class="btn" data-align="custom">ALIGN TO LANDMARK</button></div>
+      <div class="arow"><span class="dim">or a bright star / planet you can recognise:</span>
+        <select data-star>${S.sky.objects.filter(o => o.el > 8).slice(0, 14).map(o => `<option value="${esc(o.name)}">${esc(o.name)} · az ${o.az.toFixed(0)}° el ${o.el.toFixed(0)}°</option>`).join("") || "<option value=''>none above the horizon</option>"}</select>
+        <button class="btn" data-align="star">ALIGN TO IT</button></div>
       <p class="dim" style="font-size:11px">Never point at the Sun for long: it can damage the camera sensor.</p>
+    </div>
+    <div class="align">
+      <b>PREPARE THE CAMERA FOR SKY WORK</b>
+      <p>SKY MODE removes the camera's on-screen text and switches off its own auto-tracking, tours and idle moves (they fight UFO DAP). For sharp stars: point at something far away, FOCUS ONCE, then LOCK FOCUS. RESTORE puts every setting back.</p>
+      <div class="arow"><button class="btn" data-prep="sky_mode">SKY MODE</button><button class="btn" data-prep="autofocus">FOCUS ONCE</button>
+        <button class="btn" data-prep="lock_focus">LOCK FOCUS</button><button class="btn" data-prep="restore_camera">RESTORE CAMERA</button></div>
+      <div data-prepout class="pflist"></div>
     </div>`}
+    <div class="align">
+      <b>CALIBRATE</b>
+      <p>Measures this camera instead of guessing: true field of view, zoom scale, which way pan and tilt run, real head speed and video delay.
+        The camera moves by itself for about two minutes. Aim at a scene with detail first — a horizon with buildings or trees by day, or a starry sky at night.</p>
+      <div data-cal></div>
+      <div class="dim mono" data-diag style="font-size:11px;margin-top:6px"></div>
+    </div>
   </div>`;
   $("#wizBody").innerHTML = `<div class="wcol wide">
     <h2>Aim and align</h2>
@@ -410,7 +446,8 @@ function stepAim() {
     $$("[data-z]", el).forEach(b => hold(b, { zoom: +b.dataset.z }));
     $("[data-sethome]", el).onclick = async () => { const r = await api("set_home", { cam: d.id }); if (r.ok !== false) toast(`${d.name}: home position saved`); };
     $$("[data-align]", el).forEach(b => b.onclick = async () => {
-      const ref = b.dataset.align, body = { cam: d.id, ref };
+      let ref = b.dataset.align; const body = { cam: d.id, ref };
+      if (ref === "star") { ref = body.ref = $("[data-star]", el).value; if (!ref) return toast("No bright star or planet is above the horizon"); }
       if (ref === "custom") {
         body.az = parseFloat($("[data-caz]", el).value); body.el = parseFloat($("[data-cel]", el).value);
         if (!isFinite(body.az) || !isFinite(body.el)) return toast("Enter the landmark's azimuth and elevation");
@@ -418,12 +455,60 @@ function stepAim() {
       const r = await api("align", body);
       if (r.ok) toast(`${d.name}: aligned (corrected ${r.correction[0].toFixed(2)}° az, ${r.correction[1].toFixed(2)}° el)`);
     });
+    $$("[data-prep]", el).forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      const r = await api(b.dataset.prep, { cam: d.id });
+      b.disabled = false;
+      const icon = ok => ok === true ? `<i class="ck ok">✓</i>` : ok === false ? `<i class="ck bad">✕</i>` : `<i class="ck warn">!</i>`;
+      $("[data-prepout]", el).innerHTML = r.ok ? r.rows.map(x => `<div class="pf">${icon(x.ok)}<b>${esc(x.name)}</b><span>${esc(x.detail)}</span></div>`).join("")
+        : `<div class="pf">${icon(false)}<b>Camera</b><span>${esc(r.error || "failed")}</span></div>`;
+    });
+    $("[data-cal]", el).onclick = async e => {
+      const b = e.target.closest("[data-calact]"); if (!b) return;
+      const act = b.dataset.calact;
+      if (act === "start" || act === "quick") {
+        if (S.cal[d.id]) await api("calibrate", { cam: d.id, action: "discard" });
+        await api("calibrate", { cam: d.id, action: "start", ...(act === "quick" ? { steps: ["angles", "optics", "speed"] } : {}) });
+      } else {
+        const r = await api("calibrate", { cam: d.id, action: act });
+        if (act === "apply" && r.ok) { toast(`${d.name}: calibration saved`); await api("calibrate", { cam: d.id, action: "discard" }); }
+      }
+    };
   });
   clearInterval(aimTimer);
   aimTimer = setInterval(() => {
     if (!W || WSTEPS[W.step][0] !== "aim") return clearInterval(aimTimer);
-    S.daus.forEach(d => { const p = $(`[data-cam="${d.id}"] [data-pose]`); if (p) p.textContent = `AZ ${d.pose.az.toFixed(1)}°  EL ${d.pose.el.toFixed(1)}°  ${d.pose.zoom.toFixed(1)}×`; });
+    S.daus.forEach(d => {
+      const card = $(`[data-cam="${d.id}"]`); if (!card) return;
+      $("[data-pose]", card).textContent = `AZ ${d.pose.az.toFixed(1)}°  EL ${d.pose.el.toFixed(1)}°  ${d.pose.zoom.toFixed(1)}×`;
+      const box = $("[data-cal]", card), html = calHtml(d);
+      if (box.dataset.sig !== html) { box.dataset.sig = html; box.innerHTML = html; }
+      $("[data-diag]", card).textContent = d.simulated ? "" :
+        `field of view ${fx(d.pose.hfov, 1)}° · video delay ${fx(d.video_latency_s, 2)} s · head reports every ${fx(d.ptz_poll_ms, 0)} ms · ${d.ptz_errors} control errors · ${d.reconnects} video reconnects`;
+    });
   }, 250);
+}
+function calHtml(d) {
+  const c = S.cal[d.id];
+  const icon = ok => ok === true ? `<i class="ck ok">✓</i>` : ok === false ? `<i class="ck bad">✕</i>` : `<i class="ck warn">!</i>`;
+  const startBtns = `<button class="btn primary" data-calact="start">RUN CALIBRATION</button><button class="btn" data-calact="quick">QUICK (SKIP ZOOM)</button>`;
+  if (!c) return `<div class="arow">${startBtns}<span class="dim">${d.calibrated ? "Last calibrated " + esc(String(d.calibrated).slice(0, 16).replace("T", " ")) + "Z" : "Not calibrated yet — using the lens's catalogue values."}</span></div>`;
+  const log = `<div class="pflist cal">${c.progress.map(p => `<div class="pf">${icon(p.ok)}<b>${String(Math.round(p.t)).padStart(3, " ")} s</b><span>${esc(p.msg)}</span></div>`).join("")}</div>`;
+  if (c.state === "running") return `${log}<div class="arow"><span class="amber">● CAMERA MOVING — ${c.elapsed_s} s</span><button class="btn warn" data-calact="cancel">STOP</button></div>`;
+  if (c.state === "done") {
+    const r = c.result, o = r.optics || {}, sp = r.speed || {}, z = r.zoom;
+    const cell = (k, v) => `<div class="rv"><small>${k}</small><span>${v}</span></div>`;
+    return `${log}<div class="calres">
+      ${o.hfov_wide_deg ? cell("FIELD OF VIEW (WIDE)", o.hfov_wide_deg.toFixed(2) + "°") : ""}
+      ${o.hfov_wide_deg ? cell("PAN / TILT DIRECTION", (o.pan_reversed ? "pan reversed" : "pan normal") + " · " + (o.tilt_reversed ? "tilt reversed" : "tilt normal")) : ""}
+      ${o.tilt_ratio ? cell("TILT SCALE", "×" + Number(o.tilt_ratio).toFixed(3)) : ""}
+      ${z ? cell("ZOOM TABLE", z.zoom_table.map(t => `${t[0]}× ${t[1].toFixed(1)}°`).join(" · ")) : ""}
+      ${sp.pan_gain ? cell("HEAD SPEED", `pan ×${sp.pan_gain.toFixed(2)} · tilt ×${sp.tilt_gain.toFixed(2)} of commanded`) : ""}
+      ${sp.head_lag_s !== undefined ? cell("HEAD LAG", sp.head_lag_s.toFixed(2) + " s") : ""}
+      ${sp.video_latency_s !== undefined ? cell("VIDEO DELAY", sp.video_latency_s.toFixed(2) + " s") : ""}
+    </div><div class="arow"><button class="btn primary" data-calact="apply">✓ USE THESE VALUES</button><button class="btn" data-calact="discard">DISCARD</button></div>`;
+  }
+  return `${log}<div class="arow"><span class="red">${esc(c.error || "Calibration stopped.")}</span>${startBtns}<button class="btn" data-calact="discard">CLEAR</button></div>`;
 }
 
 // ------------------------------------------------------------------ 6 sensors & recording
@@ -434,15 +519,22 @@ function stepSensors() {
     <h2>Sensors and recording</h2>
     <p class="lead">Extra sensors help explain what the cameras see. Anything you don't have can stay on Simulated for rehearsal, or Off.</p>
     <div class="slist">
-      ${row("AIRCRAFT (ADS-B)", "Identifies airliners and planes so they're ruled out automatically.", seg("adsb", [["sim", "SIMULATED"], ["dump1090", "RECEIVER"], ["off", "OFF"]]),
-        W.mod.adsb === "dump1090" ? `<div class="form" style="margin-top:6px"><label>RECEIVER URL (readsb / dump1090 / tar1090 aircraft.json)</label><input data-w="mod.adsb_url"></div>` : "")}
-      ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "RTL-SDR"], ["off", "OFF"]]),
-        `<label class="chk"><input type="checkbox" data-w="mod.rf_rec"> An RF anomaly starts a recording</label>`)}
+      ${row("AIRCRAFT (ADS-B)", "Identifies airliners and planes so they're ruled out automatically.", seg("adsb", [["sim", "SIMULATED"], ["receiver", "SDR DONGLE"], ["online", "ONLINE"], ["hybrid", "BOTH"], ["off", "OFF"]]),
+        (["receiver", "hybrid"].includes(W.mod.adsb) ? `<div class="form" style="margin-top:6px"><div class="row" style="max-width:420px;align-items:end">
+            <div><label>ADS-B DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.adsb_dev"></div>
+            <div><button class="btn" id="dongleBtn">DETECT DONGLES</button></div></div></div>
+          <div class="dim" style="font-size:11px;margin-top:4px">Your own 1090 MHz antenna: works with no internet and sees aircraft the moment they transmit. UFO DAP starts the decoder for you.</div>${dongleHtml()}` : "")
+        + (["online", "hybrid"].includes(W.mod.adsb) ? `<div class="dim" style="font-size:11px;margin-top:4px">Free community feed (adsb.lol, backup airplanes.live) — no account or API key. Sends this site's position rounded to about 1 km. A few seconds behind real time.</div>` : ""))}
+      ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "SDR DONGLE"], ["off", "OFF"]]),
+        (W.mod.rf === "rtl_power" ? `<div class="form" style="margin-top:6px;max-width:200px"><label>RF DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.rf_dev"></div>` : "")
+        + `<label class="chk"><input type="checkbox" data-w="mod.rf_rec"> An RF anomaly starts a recording</label>`)}
       ${row("SENSOR PACKAGE", "Magnetometer, EMF, radiation, temperature from a USB microcontroller.", seg("sensors", [["sim", "SIMULATED"], ["serial", "USB / SERIAL"], ["off", "OFF"]]),
         (W.mod.sensors === "serial" ? `<div class="form" style="margin-top:6px"><label>COM PORT</label><input data-w="mod.serial" placeholder="COM3"></div>` : "")
         + `<label class="chk"><input type="checkbox" data-w="mod.sens_rec"> A sensor anomaly starts a recording</label>`)}
       ${row("WEATHER", "Cloud, wind and visibility, saved with every event.", seg("weather", [["sim", "SIMULATED"], ["open-meteo", "ONLINE"]]),
         W.mod.weather === "open-meteo" ? `<div class="dim" style="font-size:11px;margin-top:4px">Sends Site A's position to api.open-meteo.com.</div>` : "")}
+      ${row("SATELLITES", "Names satellites (ISS, Starlink…) so they're ruled out. Stars and planets are always named, with no internet.", seg("sat", [["celestrak", "ON"], ["off", "OFF"]]),
+        W.mod.sat === "celestrak" ? `<div class="dim" style="font-size:11px;margin-top:4px">Downloads the public satellite catalogue from celestrak.org once a day (sends nothing about your site). ${esc(S.sky.sat_status || "")}</div>` : "")}
       ${row("DETECTION SENSITIVITY", "Higher finds fainter objects but triggers on more noise.", seg("sens", [["low", "LOW"], ["normal", "NORMAL"], ["high", "HIGH"]]))}
       ${row("RECORDING", "Video before and after each detection is kept.",
         `<div class="form"><div class="row" style="max-width:360px"><div><label>SECONDS BEFORE</label><input type="number" min="0" max="30" data-w="mod.pre"></div>
@@ -452,13 +544,57 @@ function stepSensors() {
     </div></div>`;
   bind($("#wizBody"));
   $$("[data-seg]").forEach(b => b.onclick = () => { W.mod[b.dataset.seg] = b.dataset.v; wizRender(); });
+  const db = $("#dongleBtn");
+  if (db) db.onclick = async () => { db.disabled = true; db.textContent = "LOOKING…"; W.dongles = await post("/api/dongles", {}); wizRender(); };
+}
+function dongleHtml() {
+  const g = W.dongles; if (!g) return "";
+  const t = g.tools || {}, miss = [!t.rtl_test && "rtl_test.exe", !t.rtl_power && "rtl_power.exe", !t.adsb_decoder && "dump1090.exe (or readsb.exe)"].filter(Boolean);
+  return `<div class="dongles">${(g.devices || []).map(x => `<div><b>DONGLE ${x.index}</b> ${esc(x.name)} <span class="dim">serial ${esc(x.serial || "—")}</span></div>`).join("")
+    || `<div class="amber">${esc(g.error || "No dongles found.")}</div>`}
+    ${miss.length ? `<div class="amber">Missing from C:\\ufodap\\tools: ${miss.join(", ")} — see docs/FIELD_SETUP.md.</div>` : ""}</div>`;
 }
 
-// ------------------------------------------------------------------ 7 review
+// ------------------------------------------------------------------ 7 alerts & remote
+function stepRemote() {
+  const row = (title, sub, ctl) => `<div class="srow"><div><b>${title}</b><span>${sub}</span></div><div>${ctl}</div></div>`;
+  const urls = W.net ? W.net.ips.map(ip => `http://${ip}:${W.net.port}/m`) : [];
+  $("#wizBody").innerHTML = `<div class="wcol wide">
+    <h2>Alerts and remote view</h2>
+    <p class="lead">Both are optional. Skip this step if you only use the main screen.</p>
+    <div class="slist">
+      ${row("PUSH ALERTS TO PHONES", "A notification when something unidentified is tracked, even with the phone locked. Uses the free ntfy app — no account.",
+        `<div class="form"><div class="row" style="align-items:end"><div><label>TOPIC (LIKE A PRIVATE CHANNEL NAME)</label><input data-w="mod.topic" placeholder="off — press NEW TOPIC to turn on" spellcheck="false"></div>
+          <div style="display:flex;gap:6px"><button class="btn" id="topicNew">NEW TOPIC</button><button class="btn" id="topicTest">SEND TEST</button></div></div></div>
+         <ol class="howto"><li>Install <b>ntfy</b> from the App Store or Google Play.</li><li>In the app tap <b>+</b> and subscribe to the topic exactly as written above.</li><li>Press SEND TEST.</li></ol>
+         <label class="chk"><input type="checkbox" data-w="mod.n_unid"> Unidentified object tracked for 5 seconds</label>
+         <label class="chk"><input type="checkbox" data-w="mod.n_event"> Every recorded event</label>
+         <label class="chk"><input type="checkbox" data-w="mod.n_session"> Session started / ended</label>
+         <div class="dim" style="font-size:11px;margin-top:4px">Alerts are short text sent through ntfy.sh — no video and no location. Anyone who knows the topic name can read them, so keep it private.</div>`)}
+      ${row("PHONE / TABLET VIEW", "Watch status, the camera and events from another device on the same network, and log sightings from the field.",
+        `<label class="chk"><input type="checkbox" data-w="mod.remote_on" data-re> Allow other devices on this network to connect</label>
+         ${W.mod.remote_on ? `<div class="form" style="max-width:200px;margin-top:6px"><label>PIN (4–8 DIGITS)</label><input data-w="mod.pin" inputmode="numeric" maxlength="8" autocomplete="off"></div>
+           <div class="dim" style="font-size:12px;margin-top:8px">On the phone or tablet, open:</div>
+           <div class="mono urls">${urls.map(u => `<div>${u}</div>`).join("") || "…"}</div>
+           ${W.net && !W.net.bound_all ? `<div class="amber" style="font-size:12px;margin-top:6px">Close and reopen UFO DAP once after finishing setup to switch this on. Windows may ask to allow network access — choose Private networks.</div>` : ""}
+           <div class="dim" style="font-size:11px;margin-top:4px">Remote devices can only watch and add log notes; they cannot move cameras or change settings.</div>` : ""}`)}
+    </div></div>`;
+  bind($("#wizBody"));
+  if (!W.net) fetch("/api/netinfo").then(r => r.json()).then(n => { if (W) { W.net = n; if (WSTEPS[W.step][0] === "remote") wizRender(); } });
+  $("#topicNew").onclick = async () => { const r = await post("/api/notify/topic", {}); if (r.ok) { W.mod.topic = r.topic; wizRender(); } };
+  $("#topicTest").onclick = async () => {
+    if (!(W.mod.topic || "").trim()) return wizMsg("Press NEW TOPIC first.", true);
+    if (!await applyDraft("Saving alert settings")) return;
+    const r = await api("test_push");
+    if (r.ok) wizMsg("Test alert sent — it should reach the phone within a few seconds.");
+  };
+}
+
+// ------------------------------------------------------------------ 8 review
 async function stepReview() {
   const cams = usedCams();
   const line = (k, v) => `<div class="rv"><small>${k}</small><span>${v}</span></div>`;
-  const srcName = { sim: "Simulated", dump1090: "Receiver", rtl_power: "RTL-SDR", serial: "USB/serial", off: "Off", "open-meteo": "Online" };
+  const srcName = { sim: "Simulated", receiver: "SDR dongle", online: "Online", hybrid: "SDR dongle + online", celestrak: "On", rtl_power: "RTL-SDR", serial: "USB/serial", off: "Off", "open-meteo": "Online" };
   $("#wizBody").innerHTML = `<div class="wcol wide">
     <h2>Ready to go</h2>
     <p class="lead">Check the summary. When you finish, the main screen opens in <b>STANDBY</b> — nothing records until you press the big <b>GO LIVE</b> button.</p>
@@ -468,7 +604,8 @@ async function stepReview() {
       <div class="rbox"><h4>CAMERAS</h4>${cams.map(c => line(esc(c.name), `${c.source === "sim" ? "Simulator" : esc(c.host)} · site ${c.site} ·
         ${fx(W.sites[c.site].lat, 5)}, ${fx(W.sites[c.site].lon, 5)}, ${fx(W.sites[c.site].alt_m, 0)} m`)).join("")}</div>
       <div class="rbox"><h4>SENSORS</h4>${line("ADS-B", srcName[W.mod.adsb])}${line("RF", srcName[W.mod.rf])}${line("SENSORS", srcName[W.mod.sensors])}
-        ${line("WEATHER", srcName[W.mod.weather])}${line("SENSITIVITY", W.mod.sens.toUpperCase())}${line("RECORD", `${W.mod.pre}s before · ${W.mod.post}s after`)}</div>
+        ${line("WEATHER", srcName[W.mod.weather])}${line("SATELLITES", srcName[W.mod.sat])}
+        ${line("PUSH ALERTS", (W.mod.topic || "").trim() ? "On" : "Off")}${line("REMOTE VIEW", W.mod.remote_on ? "On (PIN)" : "Off")}${line("SENSITIVITY", W.mod.sens.toUpperCase())}${line("RECORD", `${W.mod.pre}s before · ${W.mod.post}s after`)}</div>
     </div>
     <h4 style="margin-top:16px">SYSTEM CHECK</h4><div id="rvChecks" class="pflist"><div class="dim">Waiting for cameras to settle…</div></div>
   </div>`;

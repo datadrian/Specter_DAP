@@ -1,0 +1,165 @@
+"""Checks for the field-readiness code: sky catalogue, ADS-B parsing, calibration fit, alerts, reports.
+
+Run:  python -m unittest discover -s tests -v
+"""
+import calendar
+import math
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from ufodap import astro, config, geo, notify, report  # noqa: E402
+from ufodap.adsb import SBSFeed  # noqa: E402
+from ufodap.calibrate import Calibrator  # noqa: E402
+from ufodap.recorder import _redact  # noqa: E402
+from ufodap.sim import SimCameraSource, SimPTZ, SimWorld  # noqa: E402
+
+CFG = config.deep_merge(config.DEFAULT, {})
+utc = lambda *a: calendar.timegm(a + (0,) * (9 - len(a)))
+
+
+class Sky(unittest.TestCase):
+    def test_great_conjunction_2020(self):
+        """Jupiter and Saturn were 0.1 degrees apart on 21 Dec 2020."""
+        t = utc(2020, 12, 21, 18, 20, 0)
+        ra1, dec1, _ = astro.planet_radec("Jupiter", t)
+        ra2, dec2, _ = astro.planet_radec("Saturn", t)
+        self.assertLess(astro.ang_sep(ra1, dec1, ra2, dec2), 0.2)
+
+    def test_total_eclipse_2024(self):
+        """At totality in Dallas the Moon must sit on the Sun (tests parallax)."""
+        t = utc(2024, 4, 8, 18, 42, 0)
+        lat, lon = 32.78, -96.80
+        maz, mel, _ = astro.moon_azel(t, lat, lon, 130)
+        ra, dec = astro.sun_radec(t)[:2]
+        saz, sel = astro.radec_to_azel(ra, dec, t, lat, lon)
+        self.assertLess(astro.ang_sep(maz, mel, saz, sel), 0.4)
+
+    def test_bright_objects_named_and_sorted(self):
+        objs = astro.bright_objects(utc(2026, 1, 15, 6, 0, 0), 36.2, -115.4, min_el=5)
+        names = [o["name"] for o in objs]
+        self.assertIn("SIRIUS", names)  # winter night in Nevada
+        mags = [o["mag"] for o in objs]
+        self.assertEqual(mags, sorted(mags))
+        self.assertTrue(all(o["el"] >= 5 for o in objs))
+
+    def test_match_bright_finds_the_star_pointed_at(self):
+        t = utc(2026, 1, 15, 6, 0, 0)
+        sirius = next(o for o in astro.bright_objects(t, 36.2, -115.4) if o["name"] == "SIRIUS")
+        hit = astro.match_bright(sirius["az"] + 0.1, sirius["el"] - 0.1, t, 36.2, -115.4)
+        self.assertIsNotNone(hit)
+        self.assertIsNone(astro.match_bright((sirius["az"] + 9) % 360, sirius["el"], t, 36.2, -115.4, max_deg=0.5))
+
+
+class Adsb(unittest.TestCase):
+    def test_sbs_lines_build_an_aircraft(self):
+        f = SBSFeed("127.0.0.1", 1)
+        f.parse("MSG,1,1,1,A1B2C3,1,2026/01/01,00:00:00.000,2026/01/01,00:00:00.000,UAL123  ,,,,,,,,,,,0")
+        f.parse("MSG,3,1,1,A1B2C3,1,2026/01/01,00:00:00.000,2026/01/01,00:00:00.000,,35000,,,36.1234,-115.5678,,,0,0,0,0")
+        f.parse("MSG,4,1,1,A1B2C3,1,2026/01/01,00:00:00.000,2026/01/01,00:00:00.000,,,450,270,,,-64,,,,,0")
+        f.parse("garbage line")
+        r = f.reports()
+        self.assertEqual(len(r), 1)
+        a = r[0]
+        self.assertEqual((a["hex"], a["flight"], a["alt_baro"], a["gs"], a["track"]), ("A1B2C3", "UAL123", 35000, 450, 270))
+        self.assertAlmostEqual(a["lat"], 36.1234)
+
+    def test_aircraft_without_position_is_not_reported(self):
+        f = SBSFeed("127.0.0.1", 1)
+        f.parse("MSG,1,1,1,ABCDEF,1,2026/01/01,00:00:00.000,2026/01/01,00:00:00.000,TEST1   ,,,,,,,,,,,0")
+        self.assertEqual(f.reports(), [])
+
+
+class Optics(unittest.TestCase):
+    def test_zoom_table_is_used_when_calibrated(self):
+        p = {"hfov_wide_deg": 60.0, "zoom_table": [[1.0, 60.0], [4.0, 16.0], [16.0, 4.2]]}
+        self.assertAlmostEqual(geo.hfov_from_cfg(p, 4.0), 16.0, places=6)
+        self.assertTrue(16.0 > geo.hfov_from_cfg(p, 8.0) > 4.2)
+        self.assertAlmostEqual(geo.hfov_from_cfg({"hfov_wide_deg": 60.0}, 1.0), 60.0, places=6)
+
+
+class Calibration(unittest.TestCase):
+    """The picture-fit must recover a known field of view from two simulated frames."""
+
+    @classmethod
+    def setUpClass(cls):
+        cfg = config.deep_merge(config.DEFAULT, {"sim": {"aircraft": 0}})
+        world = SimWorld(cfg, {"A": np.zeros(3), "B": np.array([1000.0, 0, 0])})
+        world.objects = []
+        cls.src = SimCameraSource(world, np.zeros(3), SimPTZ(cfg["cameras"][0]), 1280, 720, 15, "t")
+        cls.cal = Calibrator.__new__(Calibrator)
+
+    def frame(self, az, el, hfov):
+        acc = None
+        for _ in range(4):
+            g = cv2.cvtColor(self.src.render(time.time(), {"az": az, "el": el, "hfov": hfov, "zoom": 1, "moving": False}),
+                             cv2.COLOR_BGR2GRAY)
+            g = cv2.resize(g, (640, 360), interpolation=cv2.INTER_AREA).astype(np.float32)
+            acc = g if acc is None else acc + g
+        return acc / 4
+
+    def fit(self, az, el, d_az, d_el, true_hfov, guess, sign=1):
+        a, b = self.frame(az, el, true_hfov), self.frame(az + d_az, el + d_el, true_hfov)
+        return self.cal._fit(a, b, lambda A, B, x: self.cal._score(A, B, (az, el), (az + sign * d_az, el + sign * d_el), x),
+                             guess * 0.5, guess * 1.9)
+
+    def test_recovers_wide_fov_from_a_wrong_guess(self):
+        hf, q = self.fit(40, 35, 7.0, 0, 58.0, guess=46.0)
+        self.assertAlmostEqual(hf, 58.0, delta=0.6)
+        self.assertGreater(q, Calibrator.QUALITY)
+
+    def test_recovers_zoomed_fov(self):
+        hf, q = self.fit(40, 35, 3.5, 0, 29.0, guess=24.0)
+        self.assertAlmostEqual(hf, 29.0, delta=0.4)
+        self.assertGreater(q, Calibrator.QUALITY)
+
+    def test_wrong_pan_direction_scores_worse(self):
+        _, q_ok = self.fit(40, 35, 7.0, 0, 58.0, guess=58.0)
+        _, q_rev = self.fit(40, 35, 7.0, 0, 58.0, guess=58.0, sign=-1)
+        self.assertGreater(q_ok, q_rev + 3)
+
+
+class AlertsAndReports(unittest.TestCase):
+    def test_push_is_off_without_a_topic(self):
+        n = notify.Notifier({"notify": {"ntfy_topic": ""}})
+        self.assertFalse(n.enabled)
+        self.assertFalse(n.send("unidentified", "t", "b"))
+        self.assertTrue(notify.new_topic().startswith("ufodap-"))
+        self.assertNotEqual(notify.new_topic(), notify.new_topic())
+
+    def test_secrets_are_masked_in_saved_config(self):
+        cfg = config.deep_merge(config.DEFAULT, {"remote": {"pin": "4321"}, "notify": {"ntfy_topic": "ufodap-secret"}})
+        cfg["cameras"][0]["rtsp"]["password"] = "hunter2"
+        red = _redact(cfg)
+        text = str(red)
+        for secret in ("hunter2", "4321", "ufodap-secret"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(_redact(cfg, deep=False)["remote"]["pin"], "4321")  # operator's own settings screen
+        self.assertEqual(cfg["cameras"][0]["rtsp"]["password"], "hunter2")   # original untouched
+
+    def test_session_report_is_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            ev = {"id": "EVT-1", "dir": "projects/p/2026-01-01/EVT-1", "start_utc": "2026-01-01T00:00:10.000Z", "duration_s": 12.0,
+                  "tags": ["UNID", "SIM"], "reason": "DAU-1 track <b>", "thumb": True, "video": "cam1_annotated.mp4",
+                  "targets": [{"classification": "UNIDENTIFIED"}], "triangulation": None}
+            ses = {"id": "SES-20260101-000000Z", "start": utc(2026, 1, 1, 0, 0, 0), "end": utc(2026, 1, 1, 0, 5, 0)}
+            log = [{"utc": "2026-01-01T00:01:00.000Z", "src": "OPERATOR", "msg": "saw a light", "t": 0}]
+            rel = report.build(d, "p", {"name": "Test <Project>"}, ses, [ev], CFG, "single", log, True)
+            with open(os.path.join(d, rel), encoding="utf-8") as f:
+                html_ = f.read()
+            self.assertIn("EVT-1", html_)
+            self.assertIn("saw a light", html_)
+            self.assertIn("SIMULATED DATA", html_)
+            self.assertNotIn("<Project>", html_)  # user text is escaped
+            self.assertNotIn("track <b>", html_)
+
+
+if __name__ == "__main__":
+    unittest.main()

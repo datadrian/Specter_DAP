@@ -35,10 +35,17 @@
     <div class="title"><b>UFO DAP</b><span id="projLine">OPTICAL TRACKING · MULTI-SENSOR ACQUISITION</span></div>
     <div class="chips" id="chips"></div>
     <div class="spacer"></div>
+    <div class="rehpill" id="rehPill" style="display:none" title="Everything is simulated. Click to end the rehearsal.">REHEARSAL · SIMULATED</div>
     <div class="rec" id="rec"><i></i><span id="recText">REC</span></div>
     <div class="standby" id="standbyPill">STANDBY · NOT RECORDING</div>
     <div class="livebadge" id="liveBadge"><i></i><b>LIVE</b><span id="liveTimer">00:00:00</span><small id="liveEv">0 EVENTS</small></div>
     <button class="gobtn" id="goBtn" title="Arm detection, tracking and recording on every camera">▶ GO LIVE</button>
+    <div class="htools">
+      <button id="toneBtn" title="Alert tones: new lock, unidentified target, sharp turn, anomalies, lost video"></button>
+      <button id="voiceBtn" title="Spoken callouts. Turn off to keep the tones only"></button>
+      <button id="nightBtn" title="Night mode: an all-red screen keeps your eyes adapted to the dark">NIGHT</button>
+      <button id="wallBtn" title="Open a display-only window for a second screen or TV">WALL</button>
+    </div>
     <div class="clock"><b id="utc">--:--:--</b><span id="clockSub">UTC</span></div>
   </header>
 
@@ -95,7 +102,7 @@
         <div class="ph"><b>SKY</b><span>FROM SITE ALPHA</span><div class="r" id="skySub"></div></div>
         <div class="pb" style="padding:0;flex:none;height:440px"><canvas id="sky"></canvas></div>
         <div class="ph" style="border-top:1px solid var(--line)"><b>AIR TRAFFIC</b><span id="adsbStatus"></span></div>
-        <div class="pb" style="padding:0"><table><thead><tr><th>CALLSIGN</th><th>HEX</th><th>ALT FT</th><th>GS KT</th><th>TRK</th><th>AZ</th><th>EL</th><th>RNG KM</th></tr></thead><tbody id="acTable"></tbody></table></div>
+        <div class="pb" style="padding:0"><table><thead><tr><th>CALLSIGN</th><th>VIA</th><th>HEX</th><th>ALT FT</th><th>GS KT</th><th>TRK</th><th>AZ</th><th>EL</th><th>RNG KM</th></tr></thead><tbody id="acTable"></tbody></table></div>
       </div>
       <div class="panel">
         <div class="ph"><b>SENSOR PACKAGE</b><span id="sensStatus"></span><div class="r" id="wxLine"></div></div>
@@ -125,6 +132,7 @@
           <label>EVENTS INCLUDED</label><div id="sEvents" class="mono dim" style="font-size:11px">Tick events in the library.</div>
           <div style="display:flex;gap:6px;margin-top:10px"><button class="btn big" id="sBuild">BUILD PACKAGE</button></div>
           <label style="margin-top:14px">PACKAGES</label><div id="sList" class="files"></div>
+          <label style="margin-top:14px">SESSION REPORTS</label><div id="repList" class="files"></div>
         </div>
       </div>
     </section>

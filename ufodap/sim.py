@@ -219,6 +219,7 @@ class SimPTZ:
 
     def __init__(self, cam_cfg):
         p = cam_cfg["ptz"]
+        self.p = p
         self.max_zoom = p["max_zoom"]
         self.hfov_wide = p["hfov_wide_deg"]
         self.max_pan = p["max_pan_dps"]
@@ -268,7 +269,7 @@ class SimPTZ:
             moving = abs(self.vaz) > 0.02 or abs(self.vel) > 0.02 or self.goto_target is not None \
                 or (time.time() < self.cmd_until and abs(self.cmd[2]) > 0)
             return {"az": self.az, "el": self.el, "zoom": self.zoom,
-                    "hfov": geo.hfov_for_zoom(self.hfov_wide, self.zoom), "moving": moving,
+                    "hfov": geo.hfov_from_cfg(self.p, self.zoom), "moving": moving,
                     "cmd_active": time.time() - self.last_cmd_t < 0.6, "ok": True,
                     "raw": None, "t": self.t}
 

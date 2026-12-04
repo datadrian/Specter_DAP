@@ -1,3 +1,6 @@
 numpy>=1.26
 opencv-python>=4.8
-# optional: pyserial (serial sensor package), rtl-sdr tools on PATH (rtl_power) for live RF
+# optional:
+#   sgp4       - names satellites (pip install sgp4)
+#   pyserial   - serial sensor package
+# not Python: rtl-sdr tools and dump1090 in tools/ (see docs/FIELD_SETUP.md)

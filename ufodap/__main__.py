@@ -6,6 +6,7 @@
 """
 import argparse
 import logging
+import logging.handlers
 import os
 import subprocess
 import sys
@@ -34,6 +35,7 @@ def open_app_window(url, data_dir):
     profile = os.path.join(data_dir, "ui-profile")
     return subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1920,1080",
                              "--start-maximized", "--no-first-run", "--no-default-browser-check",
+                             "--autoplay-policy=no-user-gesture-required",
                              "--disable-features=Translate"])
 
 
@@ -62,10 +64,13 @@ def main():
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
         handlers=[logging.StreamHandler(sys.stdout),
-                  logging.FileHandler(os.path.join(ddir, "logs", "ufodap.log"), encoding="utf-8")])
+                  logging.handlers.RotatingFileHandler(os.path.join(ddir, "logs", "ufodap.log"), maxBytes=5_000_000,
+                                                       backupCount=5, encoding="utf-8")])
     app = App(cfg, args.config)
     app.start()
     host, port = cfg["system"]["http_host"], args.port or cfg["system"]["http_port"]
+    if cfg.get("remote", {}).get("enabled") and cfg["remote"].get("pin"):
+        host = "0.0.0.0"  # phones and tablets on the local network may connect (PIN required)
     httpd = serve(app, host, port)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '') else host}:{port}/"

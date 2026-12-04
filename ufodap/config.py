@@ -29,6 +29,8 @@ def _camera(cid, name, site, home_az, password=""):
             "path": "/cam/realmonitor?channel=1&subtype=0",
         },
         "onvif": {"enabled": True, "port": 80, "profile": None},
+        # Seconds the video runs behind real time (measured by calibration).
+        "video_latency_s": 0.3,
         "ptz": {
             "max_zoom": 25.0,
             "hfov_wide_deg": 58.0,
@@ -42,6 +44,8 @@ def _camera(cid, name, site, home_az, password=""):
             "north_offset_deg": 0.0,
             "max_pan_dps": 100.0,
             "max_tilt_dps": 60.0,
+            # Seconds between a move command and the head responding (measured by calibration).
+            "lag_s": 0.0,
             "home": {"az": home_az, "el": 35.0, "zoom": 1.0},
         },
     }
@@ -106,6 +110,8 @@ DEFAULT = {
         "auto_zoom_max": 12.0,
         "cue_range_m": 4000.0,
         "auto_cue": True,
+        # Extra seconds to lead a moving target, on top of the measured head lag and video delay.
+        "lead_s": 0.0,
     },
     "record": {
         "pre_s": 4.0,
@@ -117,11 +123,23 @@ DEFAULT = {
         "frame_interval": 15,
         "raw_segments": True,
         "path_video": True,
+        # Automatic recording pauses below this much free disk space.
+        "min_free_gb": 2.0,
     },
     "adsb": {
-        # "sim" (from the simulator), "dump1090" (readsb/dump1090/tar1090 aircraft.json), or "off"
+        # "sim", "receiver" (RTL-SDR dongle + dump1090/readsb), "online" (free community feed),
+        # "hybrid" (receiver, with online filling the gaps), or "off"
         "source": "sim",
+        # Which RTL-SDR dongle decodes ADS-B (the RF sweep uses rf.device_index).
+        "device_index": 1,
+        "gain": "",
+        "manage_decoder": True,
+        "decoder_exe": "",
+        "sbs_host": "127.0.0.1",
+        "sbs_port": 30003,
         "url": "http://127.0.0.1:8080/data/aircraft.json",
+        "online_provider": "adsb.lol",
+        "online_poll_s": 5.0,
         "poll_s": 1.0,
         "radius_km": 60.0,
         "match_deg": 1.5,
@@ -129,6 +147,7 @@ DEFAULT = {
     "rf": {
         # "sim", "rtl_power" (needs rtl_power on PATH and an RTL-SDR), or "off"
         "source": "sim",
+        "device_index": 0,
         "f_start_mhz": 24.0,
         "f_stop_mhz": 1700.0,
         "bins": 400,
@@ -154,6 +173,28 @@ DEFAULT = {
         # "sim" or "open-meteo" (sends site A coordinates to api.open-meteo.com)
         "source": "sim",
         "poll_s": 600,
+    },
+    "satellites": {
+        # "celestrak" downloads public orbital elements once a day (sends nothing about the site); "off"
+        "source": "off",
+        "groups": ["visual", "stations", "starlink"],
+        "min_el": 8.0,
+        "max_age_h": 24,
+        "match_deg": 1.2,
+    },
+    "catalog": {"match_deg": 0.8},
+    "notify": {
+        # ntfy push alerts: set a topic to turn on (see notify.py)
+        "ntfy_server": "https://ntfy.sh",
+        "ntfy_topic": "",
+        "unidentified": True,
+        "event": False,
+        "session": True,
+    },
+    "remote": {
+        # Phone / tablet view over the local network, protected by a PIN.
+        "enabled": False,
+        "pin": "",
     },
     "sim": {
         "mode": "night",

@@ -55,6 +55,13 @@ class DAU(threading.Thread):
         self.connected = False
         self.last_identify = 0.0
         self.last_turns = 0.0
+        self.calibrating = False
+        self.last_gray = None
+        # Real video arrives late; frames are time-stamped back to when they were taken.
+        self.video_latency = 0.0 if self.simulated else float(cam_cfg.get("video_latency_s", 0.3))
+        self.stalls = 0
+        self.last_frame_wall = time.time()
+        self.track_err = None
 
     # ------------------------------------------------------------ commands
     def lock_at(self, x, y):
@@ -90,8 +97,12 @@ class DAU(threading.Thread):
                 self.connected = False
                 self._no_signal()
                 continue
+            if not self.connected and self.frame_no:
+                self.stalls += 1
             self.connected = True
             seq, ts, proc, full, meta = r
+            self.last_frame_wall = ts
+            ts -= self.video_latency
             t0 = time.perf_counter()
             if proc is None:
                 proc = cv2.resize(full, (self.W, self.H), interpolation=cv2.INTER_AREA)
@@ -113,6 +124,7 @@ class DAU(threading.Thread):
         self.pose = pose
         W, H, hfov = self.W, self.H, pose["hfov"]
         gray = SkyDetector.preprocess(proc)
+        self.last_gray = gray
         moving = pose["moving"]
         if moving:
             self.det.reset()
@@ -135,7 +147,7 @@ class DAU(threading.Thread):
             self.lock = TargetLock(x, y, ts, source="manual")
             self.lock.add_azel(ts, *geo.pixel_to_azel(x, y, W, H, pose["az"], pose["el"], hfov))
             self.mission.on_lock_start(self, self.lock)
-        if self.lock is None and self.armed and ts > self.no_autolock_until:
+        if self.lock is None and self.armed and not self.calibrating and ts > self.no_autolock_until:
             best = self._pick_candidate(ts)
             if best:
                 self.lock = TargetLock(best.x, best.y, ts, best.w, best.h, best.vx, best.vy, "auto", best)
@@ -146,7 +158,7 @@ class DAU(threading.Thread):
         lk = self.lock
         if lk:
             self._update_lock(lk, ts, gray, pose)
-        elif self.follow and not self.went_home and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
+        elif self.follow and not self.went_home and not self.calibrating                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
             self.ptz.go_home()
             self.went_home = True
 
@@ -210,7 +222,9 @@ class DAU(threading.Thread):
             self.mission.on_lock_end(self, lk, "target lost")
             self._drop_lock(ts)
             return
-        if self.follow and lk.misses < 15 and len(lk.azel) >= 2:
+        self.track_err = (round(geo.wrap180(lk.az - pose["az"]) * math.cos(math.radians(lk.el)) / hfov, 4),
+                          round((lk.el - pose["el"]) / hfov, 4))
+        if self.follow and not self.calibrating and lk.misses < 15 and len(lk.azel) >= 2:
             self._follow(lk, pose)
 
     def _pick_candidate(self, ts):
@@ -245,8 +259,10 @@ class DAU(threading.Thread):
     def _follow(self, lk, pose):
         fc = self.fc
         raz, rel, tot = lk.rate
-        err_az = geo.wrap180(lk.az - pose["az"])
-        err_el = lk.el - pose["el"]
+        # Aim where the target will be once the head has reacted (measured lag + frame delay).
+        lead = float(self.cam["ptz"].get("lag_s", 0.0)) + self.video_latency + float(fc.get("lead_s", 0.0))
+        err_az = geo.wrap180(lk.az + raz * lead - pose["az"])
+        err_el = lk.el + rel * lead - pose["el"]
         db = pose["hfov"] * fc["deadband_frac"]
         if abs(err_az) * math.cos(math.radians(lk.el)) < db and abs(err_el) < db and tot < db:
             err_az = err_el = 0.0
@@ -299,6 +315,11 @@ class DAU(threading.Thread):
                      "cmd_active": bool(p.get("cmd_active")), "ok": bool(p.get("ok", True)),
                      "raw": p.get("raw")},
             "ptz_kind": getattr(self.ptz, "kind", "?"), "ptz_error": getattr(self.ptz, "error", ""),
+            "ptz_poll_ms": round(getattr(self.ptz, "poll_ms", 0.0)), "ptz_errors": getattr(self.ptz, "errors", 0),
+            "video_latency_s": self.video_latency, "stalls": self.stalls,
+            "reconnects": getattr(self.source, "reconnects", 0), "src_error": getattr(self.source, "error", ""),
+            "calibrating": self.calibrating, "calibrated": self.cam["ptz"].get("calibrated_utc"),
+            "track_err": self.track_err if lk else None,
             "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view,
             "mode": self.mode_label(),
             "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),

@@ -17,8 +17,11 @@ from collections import deque
 
 import numpy as np
 
+from . import astro, report
 from . import config as cfgmod
 from . import geo
+from .calibrate import Calibrator
+from .notify import Notifier
 from .adsb import ADSBReceiver
 from .dau import DAU
 from .onvif import OnvifPTZ
@@ -32,8 +35,9 @@ log = logging.getLogger("ufodap.mission")
 
 
 class Mission:
-    def __init__(self, cfg):
+    def __init__(self, cfg, rehearsal=False):
         self.cfg = cfg
+        self.rehearsal = rehearsal
         self.data_dir = cfgmod.data_dir(cfg)
         self.ffmpeg = cfgmod.find_ffmpeg(cfg)
         sites = cfg["sites"]
@@ -69,6 +73,15 @@ class Mission:
         self.running = True
         self.finalizers = []
         self.last_cue = {}
+        self.event_thumb = (0, None)
+        self.cal = {}
+        self.reports = self._load_reports()
+        self.last_disk_warn = 0.0
+        self.last_disk_check = 0.0
+        self.disk_free_gb = 999.0
+        self.sky_cache = (0.0, [])
+        self.notifier = Notifier(cfg)
+        self.satcat = astro.SatCatalog(cfg, self.data_dir, a["lat"], a["lon"], a["alt_m"])
 
         self.adsb = ADSBReceiver(cfg, self.ref, self.sites_enu, self.world)
         self.rf = RFScanner(cfg)
@@ -95,7 +108,7 @@ class Mission:
 
     # ---------------------------------------------------------------- run
     def start(self):
-        for th in [self.adsb, self.rf, self.sensors, self.weather, *self.raw_buffers.values()]:
+        for th in [self.adsb, self.rf, self.sensors, self.weather, self.satcat, *self.raw_buffers.values()]:
             th.start()
         for d in self.daus:
             d.source.start()
@@ -114,8 +127,14 @@ class Mission:
             d.ptz.close()
         for b in self.raw_buffers.values():
             b.stop()
-        for th in (self.adsb, self.rf, self.sensors, self.weather):
+        for c in self.cal.values():
+            c.cancel = True
+        for th in (self.adsb, self.rf, self.sensors, self.weather, self.satcat):
             th.running = False
+        self.adsb.close()
+        proc = getattr(self.rf, "proc", None)
+        if proc and proc.poll() is None:
+            proc.terminate()
         self.thread.join(timeout=2)
         for d in self.daus:
             d.join(timeout=2)
@@ -127,12 +146,14 @@ class Mission:
         t = time.time()
         self.live = True
         self.session = {"id": "SES-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(
-            "%Y%m%d-%H%M%SZ"), "start": t, "events": 0}
+            "%Y%m%d-%H%M%SZ"), "start": t, "events": 0, "event_ids": []}
         for d in self.daus:
             d.armed = True
             d.follow = True
         self.say("MC", f"=== GO LIVE === session {self.session['id']} - project "
                        f"'{self.project.get('name', '')}' - detection armed, recording armed", "warn")
+        self.notifier.send("session", "UFO DAP is LIVE", f"{self.project.get('name', '')}: session started, "
+                           f"{len(self.daus)} camera(s) armed.", tags="red_circle")
 
     def standby(self):
         if not self.live:
@@ -148,6 +169,37 @@ class Mission:
         self.say("MC", f"=== SESSION ENDED === {s['id'] if s else ''} after {dur / 60:.1f} min, "
                        f"{s['events'] if s else 0} event(s) recorded", "warn")
         self.session = None
+        if s:
+            s["end"] = time.time()
+            self.notifier.send("session", "UFO DAP session ended", f"{s['events']} event(s) in {dur / 60:.0f} min.")
+            threading.Thread(target=self._write_report, args=(s,), daemon=True, name="report").start()
+
+    def _write_report(self, s):
+        """Wait for the session's last recordings to finish saving, then write the report."""
+        time.sleep(self.cfg["record"]["post_s"] + 1.5)
+        for th in list(self.finalizers):
+            th.join(timeout=90)
+        try:
+            with self.lock:
+                evs = [e for e in self.events if e["id"] in s["event_ids"]]
+                lines = [l for l in self.log_lines if s["start"] <= l["t"] <= s["end"]]
+            rel = report.build(self.data_dir, cfgmod.project_slug(self.cfg), self.project, s, evs, self.cfg,
+                               self.mode, lines, any(d.simulated for d in self.daus))
+            entry = {"id": s["id"], "path": rel, "start_utc": utc_iso(s["start"]), "events": len(evs),
+                     "project": self.project.get("name", "")}
+            self.reports = [r for r in self.reports if r["id"] != s["id"]] + [entry]
+            self.say("MC", f"session report ready: {s['id']}")
+        except Exception:
+            log.exception("session report")
+
+    def _load_reports(self):
+        out = []
+        for p in glob.glob(os.path.join(self.data_dir, "projects", "*", "reports", "SES-*.html")):
+            sid = os.path.basename(p)[:-5]
+            out.append({"id": sid, "path": os.path.relpath(p, self.data_dir).replace(os.sep, "/"),
+                        "start_utc": f"{sid[4:8]}-{sid[8:10]}-{sid[10:12]}T{sid[13:15]}:{sid[15:17]}:{sid[17:19]}Z",
+                        "events": None, "project": os.path.basename(os.path.dirname(os.path.dirname(p)))})
+        return sorted(out, key=lambda r: r["id"])[-30:]
 
     def preflight(self):
         """Checks shown before going live. Each: name, ok (True/False/None=warning), detail."""
@@ -156,7 +208,15 @@ class Mission:
         add = lambda n, ok, d: out.append({"name": n, "ok": ok, "detail": d})
         for d in self.daus:
             add(f"{d.name} video", d.connected and d.proc_fps > 5,
-                f"{d.proc_fps:.0f} fps" + (" (simulator)" if d.simulated else "") if d.connected else "no video")
+                f"{d.proc_fps:.0f} fps" + (" (simulator)" if d.simulated else "") if d.connected else
+                f"no video ({getattr(d.source, 'error', '') or 'waiting'})")
+            if not d.simulated:
+                rc = getattr(d.source, "reconnects", 0)
+                add(f"{d.name} network link", None if rc > 2 or d.stalls > 2 else True,
+                    f"{rc} reconnect(s), {d.stalls} stall(s), status round-trip {getattr(d.ptz, 'poll_ms', 0):.0f} ms")
+                cal = d.cam["ptz"].get("calibrated_utc")
+                add(f"{d.name} calibration", True if cal else None,
+                    f"calibrated {cal}" if cal else "not calibrated - run it in Setup > Aim & Align")
             ok = bool(d.pose.get("ok", True))
             add(f"{d.name} PTZ", ok, f"{getattr(d.ptz, 'kind', '')} " + ("responding" if ok else
                                                                         getattr(d.ptz, "error", "no response")))
@@ -171,9 +231,15 @@ class Mission:
         add("Recorder (ffmpeg)", bool(self.ffmpeg), self.ffmpeg or "not found - video will not be saved")
         free = shutil.disk_usage(self.data_dir).free / 1e9
         add("Disk space", True if free > 20 else (None if free > 5 else False), f"{free:.0f} GB free")
-        add("ADS-B", None if self.adsb.status.startswith("no") else True, self.adsb.status)
-        add("RF monitor", True if self.rf.status != "off" else None, self.rf.status)
-        add("Sensor package", True if self.sensors.status != "off" else None, self.sensors.status)
+        bad = lambda st: st.startswith(("no ", "NO ")) or "stopped" in st
+        soft = lambda st: False if bad(st) else (None if st == "off" else True)
+        add("Aircraft (ADS-B)", soft(self.adsb.status), self.adsb.status)
+        add("RF monitor", soft(self.rf.status), self.rf.status)
+        add("Sensor package", soft(self.sensors.status), self.sensors.status)
+        sat = self.satcat.status
+        add("Satellite catalogue", True if "tracked" in sat else None, sat)
+        if self.notifier.enabled:
+            add("Push alerts", None if self.notifier.error else True, self.notifier.error or "ntfy topic set")
         return out
 
     def align(self, cam_id, ref, az=None, el=None):
@@ -182,9 +248,15 @@ class Mission:
         site = self.cfg["sites"][d.site_id]
         t = time.time()
         if ref == "moon":
-            az, el, _ = moon_azel(t, site["lat"], site["lon"])
+            az, el, _ = astro.moon_azel(t, site["lat"], site["lon"], site["alt_m"])
         elif ref == "sun":
             az, el = sun_azel(t, site["lat"], site["lon"])
+        elif ref not in ("custom", None):
+            obj = next((o for o in astro.bright_objects(t, site["lat"], site["lon"], 0.0)
+                        if o["name"] == str(ref).upper()), None)
+            if not obj:
+                return {"ok": False, "error": f"{ref} is not above the horizon"}
+            az, el = obj["az"], obj["el"]
         az, el = float(az), float(el)
         p = d.cam["ptz"]
         daz = geo.wrap180(az - d.pose["az"])
@@ -223,6 +295,9 @@ class Mission:
         rec = self.recorder
         if rec:
             rec.on_frame(dau.id, ts, jpeg, raw, row)
+            if lk and lk.misses == 0 and self.event_thumb[0] < 45 and lk.hits > self.event_thumb[0]:
+                self.event_thumb = (lk.hits, jpeg)
+                rec.thumb = jpeg
             if lk and lk.misses == 0 and lk.azel:
                 self.event_tracks.setdefault(dau.id, []).append(lk.azel[-1])
                 e = self.event_targets.setdefault(f"{dau.id}:{lk.id}", {
@@ -273,6 +348,16 @@ class Mission:
                                                            else "UNKNOWN"),
                            "detail": (f"30 s drift {net:.4f} deg/s" if net is not None else
                                       f"rate {lk.rate[2]:.3f} deg/s") + (" (sidereal-like)" if slow else "")}
+        # Named stars and planets, and catalogued satellites (real sky only: the simulator's sky is invented).
+        star = sat = None
+        if not dau.simulated:
+            if lk.rate[2] < 0.05:
+                star = astro.match_bright(lk.az, lk.el, t, lat, lon, self.cfg["catalog"]["match_deg"])
+            if star:
+                ro["celestial"] = {"result": "MATCH", "detail": f"{star[0]['name']} ({star[0]['kind']}) "
+                                                                f"{star[1]:.2f} deg away"}
+            if lk.rate[2] > 0.02:
+                sat = self.satcat.match(lk.az, lk.el, self.cfg["satellites"]["match_deg"])
         if tri:
             bird = tri["range_m"][dau.site_id] < 400 and tri["speed_mps"] < 25
             ro["bird"] = {"result": "PROBABLE" if bird else "CLEAR",
@@ -281,14 +366,27 @@ class Mission:
                                "detail": f"altitude {tri['alt_agl_m'] / 1000:.1f} km"}
         else:
             ro["bird"] = {"result": "UNKNOWN", "detail": "needs second-site fix for range"}
-            ro["satellite"] = {"result": "UNKNOWN", "detail": "needs range (or TLE catalogue)"}
+            cat = self.satcat.status
+            ro["satellite"] = {"result": "CLEAR", "detail": f"none of {cat} within "
+                                                            f"{self.cfg['satellites']['match_deg']} deg"} \
+                if "tracked" in cat and not dau.simulated else \
+                {"result": "UNKNOWN", "detail": "satellite catalogue " + ("not used in simulation" if dau.simulated
+                                                                          else cat)}
+        if sat:
+            ro["satellite"] = {"result": "MATCH", "detail": f"{sat[0]['name']} {sat[1]:.2f} deg away, "
+                                                            f"{sat[0]['range_km']} km"
+                                                            + ("" if sat[0]["sunlit"] else " (in shadow)")}
         lk.ruleouts = ro
         if lk.match:
             cls = f"AIRCRAFT {lk.match['flight']}"
         elif ro["moon_sun"]["result"] == "MATCH":
             cls = "MOON/SUN"
+        elif star:
+            cls = f"{star[0]['kind'].upper()} {star[0]['name']}"
         elif ro["celestial"]["result"] == "MATCH":
             cls = "CELESTIAL/STATIC"
+        elif sat:
+            cls = f"SATELLITE {sat[0]['name']}"[:34]
         elif ro["satellite"]["result"] == "MATCH":
             cls = "SATELLITE"
         elif ro["bird"]["result"] == "PROBABLE":
@@ -300,6 +398,12 @@ class Mission:
                 self.say(dau.name, f"TGT-{lk.id:03d} classified {cls}")
             lk.classification = cls
             lk.identified_since = t if cls != "UNIDENTIFIED" else None
+        if cls == "UNIDENTIFIED" and self.live and lk.duration > 5 and not getattr(lk, "notified", False):
+            lk.notified = True
+            self.notifier.send("unidentified", f"UNIDENTIFIED target - {dau.name}",
+                               f"TGT-{lk.id:03d} at AZ {lk.az:.1f} EL {lk.el:.1f}, {lk.rate[2]:.2f} deg/s, "
+                               f"tracked {lk.duration:.0f} s. Not an aircraft, star, planet or known satellite.",
+                               priority="high", tags="rotating_light", min_gap=30)
 
     # ---------------------------------------------------------------- fusion loop
     def _loop(self):
@@ -309,6 +413,10 @@ class Mission:
             try:
                 acs, trails = self.adsb.snapshot()
                 self.aircraft_cache = acs
+                if t - self.last_disk_check > 30:
+                    import shutil
+                    self.last_disk_check = t
+                    self.disk_free_gb = shutil.disk_usage(self.data_dir).free / 1e9
                 self._triangulate(t)
                 self._auto_cue(t)
                 self._triggers(t)
@@ -432,13 +540,23 @@ class Mission:
 
     # ---------------------------------------------------------------- events
     def _open_event(self, t, reason):
+        import shutil
+        self.disk_free_gb = shutil.disk_usage(self.data_dir).free / 1e9
+        if self.disk_free_gb < self.cfg["record"].get("min_free_gb", 2.0) and not self.manual_record:
+            if t - self.last_disk_warn > 60:
+                self.last_disk_warn = t
+                self.say("MC", f"DISK NEARLY FULL ({self.disk_free_gb:.1f} GB free) - automatic recording paused. "
+                               f"Free up space; manual record (R) still works.", "warn")
+            return
         eid = "EVT-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y%m%d-%H%M%SZ")
         sim = any(d.simulated for d in self.daus)
         self.event_targets, self.event_tracks, self.event_triggers = {}, {}, []
         self.tri_count0 = 0
         rec = EventRecorder(self.cfg, self.data_dir, self.ffmpeg, eid, t, reason, sim, cfgmod.project_slug(self.cfg))
+        self.event_thumb = (0, None)
         if self.session:
             self.session["events"] += 1
+            self.session["event_ids"].append(eid)
         for d in self.daus:
             rec.add_camera(d.id, d.preroll())
         self.recorder = rec
@@ -501,12 +619,16 @@ class Mission:
         with self.lock:
             self.events = [e for e in self.events if e["id"] != eid] + [entry]
         self.say("MC", f"{eid} saved: {len(summary.get('files', []))} files")
+        self.notifier.send("event", f"Event recorded: {' '.join(summary.get('tags', [])) or 'no tags'}",
+                           f"{eid}, {summary['duration_s']:.0f} s. {summary.get('reason', '')}")
 
     @staticmethod
     def _event_entry(s, rel):
         return {"id": s["id"], "dir": rel, "project": s.get("project", ""), "start_utc": s["start_utc"],
                 "duration_s": s["duration_s"],
                 "tags": s.get("tags", []), "reason": s.get("reason", ""), "files": s.get("files", []),
+                "session": s.get("session"), "thumb": "thumb.jpg" in s.get("files", []),
+                "video": next((f for f in s.get("files", []) if f.endswith("_annotated.mp4")), None),
                 "targets": [{"camera": x["camera"], "target_id": x["target_id"], "classification": x.get("classification"),
                              "duration_s": x.get("duration_s"), "sharp_turns": x.get("sharp_turns", 0)}
                             for x in s.get("targets", [])],
@@ -588,6 +710,14 @@ class Mission:
                 self.world.set_mode(c.get("value", "night"))
                 for dd in self.daus:
                     dd.det.reset()
+        elif cmd == "calibrate":
+            return self.calibrate(d, c)
+        elif cmd in ("sky_mode", "lock_focus", "autofocus", "restore_camera"):
+            return self.camera_prep(d, cmd)
+        elif cmd == "test_push":
+            if not self.notifier.enabled:
+                return {"ok": False, "error": "set a push topic first"}
+            self.notifier.send("test", "UFO DAP test alert", "Push alerts are working.", tags="white_check_mark")
         elif cmd == "rf_burst":
             self.rf.inject_burst()
         elif cmd == "sensor_disturb":
@@ -595,6 +725,69 @@ class Mission:
         else:
             return {"ok": False, "error": f"unknown command {cmd}"}
         return {"ok": True}
+
+    def calibrate(self, d, c):
+        act = c.get("action", "start")
+        cur = self.cal.get(d.id)
+        if act == "start":
+            if cur and cur.state == "running":
+                return {"ok": False, "error": "calibration already running"}
+            if self.live:
+                return {"ok": False, "error": "end the live session before calibrating"}
+            if not d.connected:
+                return {"ok": False, "error": "no video from this camera"}
+            steps = tuple(x for x in c.get("steps", ("angles", "optics", "zoom", "speed"))
+                          if x in ("angles", "optics", "zoom", "speed"))
+            self.cal[d.id] = Calibrator(d, self, steps)
+            self.cal[d.id].start()
+            self.say(d.name, f"calibration started ({', '.join(steps)})")
+        elif not cur:
+            return {"ok": False, "error": "no calibration has been run"}
+        elif act == "cancel":
+            cur.cancel = True
+        elif act == "apply":
+            if cur.state != "done":
+                return {"ok": False, "error": "calibration did not finish"}
+            changes = cur.apply()
+            self.say(d.name, "calibration applied: " + ("; ".join(changes) or "no changes needed"))
+            return {"ok": True, "changes": changes}
+        elif act == "discard":
+            cur.revert_trial()
+            del self.cal[d.id]
+        return {"ok": True}
+
+    def camera_prep(self, d, cmd):
+        """Dahua camera settings for sky work. Returns per-setting results."""
+        if d.simulated:
+            return {"ok": False, "error": "camera settings apply to real cameras"}
+        from .dahua import Dahua, DahuaError
+        dh = Dahua.for_camera(d.cam)
+        try:
+            if not dh.available():
+                return {"ok": False, "error": "this camera does not answer the Dahua settings API"}
+            if cmd == "sky_mode":
+                rows = dh.sky_mode()
+            elif cmd == "lock_focus":
+                rows = dh.lock_focus()
+            elif cmd == "restore_camera":
+                rows = dh.restore()
+            else:
+                dh.autofocus()
+                rows = [{"name": "Autofocus", "ok": True, "detail": "focusing once - wait for it to settle"}]
+        except DahuaError as e:
+            return {"ok": False, "error": str(e)}
+        for r in rows:
+            self.say(d.name, f"camera: {r['name']} - {r['detail']}")
+        return {"ok": True, "rows": rows}
+
+    def sky_objects(self, t):
+        """Bright stars and planets above site A, refreshed every few seconds."""
+        if t - self.sky_cache[0] > 5:
+            a = self.cfg["sites"]["A"]
+            objs = [{"name": o["name"], "kind": o["kind"], "az": round(o["az"], 2), "el": round(o["el"], 2),
+                     "mag": o["mag"]} for o in astro.bright_objects(t, a["lat"], a["lon"], 3.0, 2.3)]
+            self.sky_cache = (t, objs)
+        return self.sky_cache[1]
 
     def _cue(self, c):
         """Point one DAU at the target another DAU holds (handoff for triangulation)."""
@@ -640,13 +833,18 @@ class Mission:
             "t": t, "utc": utc_iso(t), "uptime_s": round(t - self.started),
             "system": self.cfg["system"]["name"], "mission_id": id(self), "mode": self.mode,
             "project": self.project, "setup_done": bool(self.cfg["system"].get("setup_done")),
-            "live": self.live,
+            "live": self.live, "rehearsal": self.rehearsal,
+            "disk_free_gb": round(self.disk_free_gb, 1),
+            "cal": {k: c.summary() for k, c in self.cal.items()},
+            "reports": self.reports[-12:],
+            "notify": {"enabled": self.notifier.enabled, "sent": self.notifier.sent, "error": self.notifier.error},
+            "adsb_detail": self.adsb.detail,
             "session": None if not self.session else {**self.session, "elapsed_s": round(t - self.session["start"])},
             "sites": {sid: {**s, "enu": [round(float(v), 1) for v in self.sites_enu[sid]]}
                       for sid, s in self.cfg["sites"].items()},
             "daus": [d.state() for d in self.daus],
             "aircraft": [{"hex": a["hex"], "flight": a["flight"], "alt_ft": a["alt_ft"], "gs_kt": a["gs_kt"],
-                          "track": a["track"], "squawk": a["squawk"], "lat": a["lat"], "lon": a["lon"],
+                          "track": a["track"], "squawk": a["squawk"], "lat": a["lat"], "lon": a["lon"], "src": a.get("src", ""),
                           "e": round(float(a["enu"][0])), "n": round(float(a["enu"][1])),
                           "sites": {k: {kk: round(vv, 3) for kk, vv in v.items()} for k, v in a["sites"].items()},
                           "trail": trails.get(a["hex"], [])[-30:]} for a in acs],
@@ -656,7 +854,9 @@ class Mission:
             "sensors": self.sensors.snapshot(),
             "weather": {"status": self.weather.status, **self.weather.current},
             "sky": {"sun": {"az": round(saz, 2), "el": round(sel, 2)},
-                    "moon": {"az": round(maz, 2), "el": round(mel, 2), "illum": round(ill, 2)}},
+                    "moon": {"az": round(maz, 2), "el": round(mel, 2), "illum": round(ill, 2)},
+                    "objects": self.sky_objects(t), "sats": self.satcat.snapshot(25),
+                    "sat_status": self.satcat.status},
             "recording": self.recording,
             "event": None if not self.recorder else {
                 "id": self.recorder.id, "elapsed_s": round(t - self.recorder.t_start, 1),

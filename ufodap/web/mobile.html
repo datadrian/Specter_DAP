@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#04070b">
+<title>UFO DAP · Remote</title>
+<style>
+  :root { --bg: #04070b; --panel: #08111a; --line: #15293a; --line2: #1f3d55; --text: #d3e4ef; --dim: #6d879b; --cyan: #3cc8f5;
+    --green: #3ddc84; --amber: #ffb020; --red: #ff4d5e; --mono: Consolas, "SF Mono", Menlo, monospace; }
+  * { box-sizing: border-box; }
+  html.night { filter: sepia(1) saturate(7) hue-rotate(-42deg) brightness(.62) contrast(1.05); }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px system-ui, "Segoe UI", sans-serif; padding-bottom: calc(76px + env(safe-area-inset-bottom)); }
+  header { position: sticky; top: 0; z-index: 5; background: #050a10; border-bottom: 1px solid var(--line); padding: 10px 12px; display: flex; align-items: center; gap: 10px; }
+  header b { letter-spacing: 4px; font-size: 16px; }
+  header .proj { color: var(--dim); font-size: 11px; letter-spacing: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .pill { font: 600 11px var(--mono); letter-spacing: 1px; padding: 4px 9px; border-radius: 3px; border: 1px solid var(--amber); color: var(--amber); white-space: nowrap; }
+  .pill.live { border-color: var(--red); color: #fff; background: var(--red); }
+  body.live header { border-bottom-color: var(--red); }
+  main { max-width: 900px; margin: 0 auto; padding: 10px; display: grid; gap: 10px; }
+  @media (min-width: 760px) { main { grid-template-columns: 1.4fr 1fr; } .wide { grid-column: 1 / 3; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .card h3 { margin: 0; padding: 8px 12px; font: 600 11px system-ui; letter-spacing: 2px; color: var(--cyan); border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
+  .card h3 span { color: var(--dim); font-weight: 400; letter-spacing: 1px; }
+  .video { background: #000; aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center; }
+  .video img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .tabs { display: flex; border-bottom: 1px solid var(--line); }
+  .tabs button { flex: 1; background: none; border: 0; color: var(--dim); padding: 9px; font: 600 12px system-ui; letter-spacing: 1px; border-bottom: 2px solid transparent; }
+  .tabs button.on { color: var(--cyan); border-bottom-color: var(--cyan); }
+  .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px 12px; }
+  .kv small { display: block; color: var(--dim); font-size: 10px; letter-spacing: 1.4px; }
+  .kv span { font: 15px var(--mono); }
+  .cls { margin: 10px 12px 0; padding: 8px 10px; border-radius: 4px; font: 600 14px var(--mono); letter-spacing: 1px; border: 1px solid var(--line2); color: var(--dim); }
+  .cls.unid { border-color: var(--red); color: #fff; background: rgba(255, 77, 94, .22); animation: pulse 1s infinite; }
+  .cls.known { border-color: var(--green); color: var(--green); }
+  @keyframes pulse { 50% { background: rgba(255, 77, 94, .5); } }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
+  .chip { font: 11px var(--mono); border: 1px solid var(--line2); padding: 3px 8px; border-radius: 10px; color: var(--dim); }
+  .chip.ok { color: var(--green); border-color: rgba(61, 220, 132, .4); } .chip.bad { color: var(--red); border-color: var(--red); } .chip.warn { color: var(--amber); border-color: var(--amber); }
+  .ev { display: grid; grid-template-columns: 112px 1fr; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+  .ev img { width: 112px; height: 63px; object-fit: cover; background: #000; border: 1px solid var(--line2); border-radius: 3px; }
+  .ev b { font: 12px var(--mono); } .ev small { color: var(--dim); font: 11px var(--mono); display: block; margin-top: 2px; }
+  .tag { font: 10px var(--mono); border: 1px solid currentColor; border-radius: 2px; padding: 1px 5px; margin-right: 4px; color: var(--dim); }
+  .tag.UNID, .tag.SHARPTURN { color: var(--red); } .tag.ADSB { color: var(--green); } .tag.SIM { color: var(--amber); } .tag.TRI { color: #e06cff; }
+  .log { font: 11.5px var(--mono); padding: 8px 12px; max-height: 240px; overflow: auto; line-height: 1.5; }
+  .log .t { color: var(--dim); } .log .s { color: var(--cyan); }
+  .empty { padding: 16px 12px; color: var(--dim); font-size: 13px; }
+  footer { position: fixed; left: 0; right: 0; bottom: 0; background: #050a10; border-top: 1px solid var(--line); padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); display: flex; gap: 8px; z-index: 6; }
+  footer button { background: #0a1722; border: 1px solid var(--line2); color: var(--text); border-radius: 5px; padding: 0 12px; height: 50px; font: 600 12px system-ui; letter-spacing: 1px; }
+  footer button.main { flex: 1; background: #123a25; border-color: var(--green); color: #d6ffe6; font-size: 15px; }
+  footer button.on { color: var(--cyan); border-color: var(--cyan); }
+  #banner { display: none; position: sticky; top: 45px; z-index: 4; background: var(--red); color: #fff; padding: 10px 12px; font: 600 14px var(--mono); letter-spacing: 1px; text-align: center; }
+  #banner.on { display: block; }
+  #offline { display: none; background: #3a2a05; color: var(--amber); padding: 8px 12px; font: 12px var(--mono); text-align: center; }
+  #offline.on { display: block; }
+</style>
+</head>
+<body>
+<header><b>UFO DAP</b><span class="proj" id="proj"></span><span class="pill" id="pill">STANDBY</span></header>
+<div id="offline">Lost contact with the control computer — retrying…</div>
+<div id="banner"></div>
+<main>
+  <div class="card">
+    <div class="tabs" id="tabs"></div>
+    <div class="video"><img id="vid" alt=""></div>
+    <div class="cls" id="cls">NO TARGET</div>
+    <div class="kv" id="kv"></div>
+  </div>
+  <div>
+    <div class="card"><h3>SYSTEM <span id="clock"></span></h3><div class="chips" id="chips"></div></div>
+    <div class="card" style="margin-top:10px"><h3>LOG</h3><div class="log" id="log"></div></div>
+  </div>
+  <div class="card wide"><h3>EVENTS <span id="evn"></span></h3><div id="events"></div></div>
+</main>
+<footer>
+  <button id="snd">ALERTS OFF</button>
+  <button id="night">NIGHT</button>
+  <button class="main" id="mark">＋ LOG A SIGHTING</button>
+</footer>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fx = (v, d = 1) => (v === null || v === undefined || isNaN(v)) ? "—" : Number(v).toFixed(d);
+let S = null, cam = null, mission = null, ctx = null, alertsOn = false, fails = 0;
+const seen = new Set();
+
+function beep() {
+  if (!alertsOn || !ctx) return;
+  let t = ctx.currentTime + 0.02;
+  for (const f of [740, 988, 740, 988]) {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "square"; o.frequency.value = f; g.gain.value = 0.12;
+    o.connect(g).connect(ctx.destination); o.start(t); o.stop(t + 0.16); t += 0.21;
+  }
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 400]);
+}
+$("#snd").onclick = () => {
+  alertsOn = !alertsOn;
+  if (alertsOn) { ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(); ctx.resume(); beep(); }
+  $("#snd").textContent = alertsOn ? "ALERTS ON" : "ALERTS OFF"; $("#snd").classList.toggle("on", alertsOn);
+};
+$("#night").onclick = () => {
+  const on = document.documentElement.classList.toggle("night");
+  $("#night").classList.toggle("on", on); localStorage.setItem("ufodapNight", on ? "1" : "");
+};
+if (localStorage.getItem("ufodapNight")) $("#night").click();
+$("#mark").onclick = async () => {
+  const t = prompt("What did you see? (goes into the mission log with the time)", "Visual sighting: ");
+  if (!t) return;
+  const r = await fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cmd: "mark", text: t }) });
+  if (!r.ok) alert("Could not send the note.");
+};
+
+const streamUrl = id => `${location.protocol}//${location.hostname}:${S.stream_port || location.port}/stream/${id}.mjpg?fps=6&m=${mission}`;
+function setCam(id) {
+  cam = id;
+  $("#vid").src = document.hidden ? "" : streamUrl(id);
+  renderTabs();
+}
+function renderTabs() {
+  $("#tabs").innerHTML = S.daus.length > 1 ? S.daus.map(d => `<button class="${d.id === cam ? "on" : ""}" data-id="${d.id}">${esc(d.name)}</button>`).join("") : "";
+  $("#tabs").querySelectorAll("button").forEach(b => b.onclick = () => setCam(b.dataset.id));
+}
+document.addEventListener("visibilitychange", () => { if (cam) $("#vid").src = document.hidden ? "" : streamUrl(cam); });
+
+function render() {
+  document.body.classList.toggle("live", S.live);
+  $("#proj").textContent = (S.project?.name || "").toUpperCase() + (S.rehearsal ? " · REHEARSAL" : "");
+  const pill = $("#pill"); pill.className = "pill" + (S.live ? " live" : "");
+  pill.textContent = S.live ? `LIVE · ${S.session ? S.session.events + " EV" : ""}` : "STANDBY";
+  $("#clock").textContent = S.utc.slice(11, 19) + "Z";
+  if (mission !== S.mission_id || !S.daus.some(d => d.id === cam)) { mission = S.mission_id; if (S.daus.length) setCam(S.daus[0].id); }
+  const d = S.daus.find(x => x.id === cam);
+  if (d) {
+    const l = d.lock, cls = $("#cls");
+    cls.textContent = l ? `TGT-${String(l.id).padStart(3, "0")} · ${l.classification}` : (d.armed ? "SEARCHING — NO TARGET" : "STANDBY — NO TARGET");
+    cls.className = "cls" + (l ? (l.classification === "UNIDENTIFIED" ? " unid" : " known") : "");
+    const kv = (k, v) => `<div><small>${k}</small><span>${v}</span></div>`;
+    $("#kv").innerHTML = l ? kv("AZIMUTH", fx(l.az, 1) + "°") + kv("ELEVATION", fx(l.el, 1) + "°") + kv("TRACKED", fx(l.duration, 0) + " s")
+        + kv("ANG. RATE", fx(l.rate[2], 2) + "°/s") + kv("SHARP TURNS", l.turns.length) + kv("ZOOM", fx(d.pose.zoom, 1) + "×")
+      : kv("CAMERA AZ", fx(d.pose.az, 1) + "°") + kv("CAMERA EL", fx(d.pose.el, 1) + "°") + kv("VIDEO", d.connected ? fx(d.fps, 0) + " fps" : "NO SIGNAL");
+  }
+  // alert banner for any camera holding an unidentified target
+  const hot = S.daus.filter(x => x.lock && x.lock.classification === "UNIDENTIFIED" && x.lock.duration > 4);
+  $("#banner").classList.toggle("on", hot.length > 0);
+  if (hot.length) $("#banner").textContent = hot.map(x => `UNIDENTIFIED · ${x.name} · AZ ${fx(x.lock.az, 0)}° EL ${fx(x.lock.el, 0)}°`).join("   ");
+  hot.forEach(x => { const k = S.mission_id + x.id + x.lock.id; if (!seen.has(k)) { seen.add(k); beep(); } });
+  const down = st => /^no |stopped/i.test(st);
+  const chip = (n, c) => `<span class="chip ${c}">${esc(n)}</span>`;
+  $("#chips").innerHTML = S.daus.map(x => chip(`${x.name} ${x.connected ? x.mode : "NO VIDEO"}`, x.connected ? "ok" : "bad")).join("")
+    + chip(`ADS-B ${S.adsb_status === "off" ? "off" : S.aircraft.length + " aircraft"}`, S.adsb_status === "off" ? "" : down(S.adsb_status) ? "bad" : "ok")
+    + chip("RF " + (S.rf.active ? "ANOMALY" : S.rf.status.split(" ")[0]), down(S.rf.status) ? "bad" : S.rf.active ? "warn" : "")
+    + chip("SENSORS " + (S.sensors.active ? "ANOMALY" : S.sensors.status.split(" ")[0]), down(S.sensors.status) ? "bad" : S.sensors.active ? "warn" : "")
+    + chip(S.recording ? "● RECORDING" : "not recording", S.recording ? "bad" : "")
+    + chip(`disk ${fx(S.disk_free_gb, 0)} GB`, S.disk_free_gb < 3 ? "bad" : S.disk_free_gb < 10 ? "warn" : "");
+  $("#evn").textContent = S.events.length;
+  const sig = S.events.map(e => e.id).join();
+  if ($("#events").dataset.sig !== sig) {
+    $("#events").dataset.sig = sig;
+    $("#events").innerHTML = S.events.slice().reverse().slice(0, 30).map(e => `<a class="ev" ${e.video ? `href="/data/${e.dir}/${esc(e.video)}" target="_blank"` : ""}>
+      ${e.thumb ? `<img loading="lazy" src="/data/${e.dir}/thumb.jpg" alt="">` : "<span></span>"}
+      <div><b>${e.start_utc.slice(11, 19)}Z · ${fx(e.duration_s, 0)} s</b><small>${e.tags.map(t => `<span class="tag ${esc(t)}">${esc(t)}</span>`).join("")}</small>
+      <small>${esc([...new Set((e.targets || []).map(t => t.classification))].join(", ") || e.reason || "")}</small></div></a>`).join("")
+      || `<div class="empty">No events recorded yet.</div>`;
+  }
+  const lg = $("#log"), bottom = lg.scrollHeight - lg.scrollTop - lg.clientHeight < 30;
+  lg.innerHTML = S.log.slice(-40).map(l => `<div><span class="t">${l.utc.slice(11, 19)}</span> <span class="s">${esc(l.src)}</span> ${esc(l.msg)}</div>`).join("");
+  if (bottom) lg.scrollTop = lg.scrollHeight;
+}
+async function poll() {
+  try {
+    const r = await fetch("/api/state");
+    if (r.status === 401 || r.status === 403) return location.reload();   // PIN changed or remote view switched off
+    S = await r.json(); fails = 0; $("#offline").classList.remove("on");
+    render();
+  } catch (e) { if (++fails > 3) $("#offline").classList.add("on"); }
+  setTimeout(poll, document.hidden ? 4000 : 700);
+}
+poll();
+</script>
+</body>
+</html>

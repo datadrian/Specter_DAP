@@ -192,3 +192,14 @@ def find_sharp_turns(history, min_deg=50.0, window_s=0.6, min_move_deg=0.05):
             p = pts[i]
             out.append((p[0], p[3], p[4], turn))
     return out
+
+
+def hfov_from_cfg(ptz_cfg, zoom):
+    """Horizontal FOV for a nominal zoom factor: from the camera's calibrated zoom table
+    ([[zoom, hfov_deg], ...]) when it has one, else the ideal-lens model."""
+    tab = ptz_cfg.get("zoom_table")
+    if tab and len(tab) >= 2:
+        zs = [r[0] for r in tab]
+        # interpolate in log space: FOV falls roughly as 1/zoom
+        return float(math.exp(np.interp(math.log(max(zoom, 1e-3)), np.log(zs), np.log([r[1] for r in tab]))))
+    return hfov_for_zoom(ptz_cfg["hfov_wide_deg"], zoom)

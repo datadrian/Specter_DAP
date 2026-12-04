@@ -23,7 +23,7 @@ simulated frame and recording is labelled as simulated.
 | | |
 |---|---|
 | **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. |
-| **SENSORS** | RF spectrum with waterfall, sky dome (sun, moon, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
+| **SENSORS** | RF spectrum with waterfall, sky dome (sun, moon, named stars and planets, satellites, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
 | **EVENTS** | Recorded events: playback of the annotated, path and raw videos, targets, triangulation, files. Data-submission packager. |
 | **SETUP** | Cameras and sites, live tuning of detection, tracking, follow, recording and sensor triggers, and the simulation director. |
 
@@ -62,21 +62,33 @@ Shortcuts: `R` toggles manual recording, `M` adds a note to the log.
 
 Folder tags: `SHARPTURN`, `TRI`, `ADSB`, `UNID`, `SIM`.
 
-## Connecting the Dahua PTZ
+## Going to real hardware
 
-In SETUP, choose **IP camera** for the DAU, enter the IP, username and password, save, and
-restart. Then calibrate. The raw ONVIF → degrees mapping in `config/system.json`
-(`pan_offset`, `pan_scale`, `tilt_offset`, `tilt_scale`) was fitted from a single reading and
-needs checking against the camera's on-screen P/T. `north_offset_deg` aligns pan 0 to true
-north, and each site needs its real latitude, longitude and altitude for ADS-B and
-triangulation to line up.
+**`docs/FIELD_SETUP.md`** is the step-by-step guide: installs, the two SDR dongles, first-camera
+bring-up, two-site networking, phone view and push alerts, and what has only been proven in the simulator.
 
-## Live sensors
+The setup wizard (SETUP → RUN SETUP WIZARD) covers all of it:
 
-* **ADS-B**: run readsb or dump1090 with an RTL-SDR and set `adsb.source` to `dump1090`.
-* **RF**: install the rtl-sdr tools and set `rf.source` to `rtl_power`.
-* **Sensor package**: set `sensors.source` to `serial`. The device sends one JSON object per line.
-* **Weather**: set `weather.source` to `open-meteo`. This sends site A's coordinates to api.open-meteo.com.
+* **Cameras**: scan the network or enter IP / user / password; the password stays in the local,
+  git-ignored `config/system.json` and is masked in everything that is recorded.
+* **Aim & Align**: SKY MODE (removes on-screen text, turns off the camera's own tracking and tours),
+  focus lock, alignment to the Moon or a named star/planet, and **calibration**, which measures the real
+  field of view, zoom table, pan/tilt direction, head speed, head lag and video delay.
+* **Aircraft (ADS-B)**: `receiver` (a second RTL-SDR dongle; UFO DAP runs dump1090), `online`
+  (adsb.lol with airplanes.live as backup — free, no API key, position rounded to ~1 km), `hybrid`, `sim` or `off`.
+* **RF**: `rtl_power` on its own dongle (`rf.device_index`).
+* **Sky catalogue**: bright stars, planets and the Moon are named offline; satellites need
+  `pip install sgp4` and download public orbital elements from CelesTrak once a day.
+* **Sensor package**: `serial` — the device sends one JSON object per line.
+* **Weather**: `open-meteo` sends site A's coordinates to api.open-meteo.com.
+* **Alerts & remote**: push alerts through ntfy; a PIN-protected phone / tablet view at `/m`.
+
+A real source that is missing shows as a red chip and a failed pre-flight line; it is never replaced
+by simulated data. **START REHEARSAL** swaps in the simulator without touching the saved settings.
+
+Other tools: alert tones and spoken callouts, night (red) mode, a wall display for a second screen
+(`/?wall=1`), event thumbnails, a session report written at END SESSION, and DOWNLOAD DIAGNOSTICS.
+Live video is served on the main port + 1 (8041) so it never starves commands.
 
 ## Tests
 

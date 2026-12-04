@@ -9,6 +9,8 @@ const CAMCOL = ["#3cc8f5", "#b394ff", "#ffd166", "#06d6a0"];
 let S = null, view = "ops", camsBuilt = null, lastSweep = -1, mapHalfKm = 12, selEvent = null;
 const subEvents = new Set();
 let autoWizard = false;
+const WALL = new URLSearchParams(location.search).has("wall");  // display-only window for a second screen
+if (WALL) document.documentElement.classList.add("wall");
 
 // ---------------------------------------------------------------- utils
 function toast(msg) {
@@ -26,6 +28,8 @@ function fit(c) {
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
   const g = c.getContext("2d"); g.setTransform(dpr, 0, 0, dpr, 0, 0); return [g, w, h];
 }
+/** Live video URL. Video is served on its own port so it never uses up the browser's connections for commands. */
+const streamUrl = (id, fps) => `${location.protocol}//${location.hostname}:${S.stream_port || location.port}/stream/${id}.mjpg?fps=${fps}&m=${S.mission_id}`;
 const camColor = i => CAMCOL[i % CAMCOL.length];
 
 // ---------------------------------------------------------------- navigation
@@ -34,7 +38,7 @@ function setView(v) {
   $$("nav button").forEach(b => b.classList.toggle("active", b.dataset.view === v));
   $$(".view").forEach(s => s.classList.toggle("active", s.id === "v-" + v));
   // Only pull live video while it is on screen.
-  $$(".cam img").forEach(img => { img.src = v === "ops" ? img.dataset.src : ""; });
+  $$(".cam img").forEach(img => { img.src = v === "ops" && !$("#wiz").classList.contains("on") ? img.dataset.src : ""; });
   if (v === "events") loadSubmissions();
   if (v === "setup") loadSettings();
   requestAnimationFrame(() => {
@@ -45,12 +49,124 @@ function setView(v) {
 }
 $$("nav button").forEach(b => b.onclick = () => setView(b.dataset.view));
 document.addEventListener("keydown", e => {
+  if (WALL) return;
   if (e.target.matches("input, textarea, select") || document.body.classList.contains("modal-open")) return;
   const k = e.key.toLowerCase();
   if ("1234".includes(k)) setView(["ops", "sensors", "events", "setup"][+k - 1]);
   if (k === "r") api("record");
   if (k === "m") mark();
 });
+
+// ---------------------------------------------------------------- alert tones and spoken callouts
+const Snd = { ctx: null, quiet: true,   // the wall display stays silent: the main window makes the sound
+  tones: !WALL && localStorage.getItem("ufodapTones") !== "0", voice: !WALL && localStorage.getItem("ufodapVoice") !== "0" };
+const TONES = {
+  acquire: [[880, .07], [0, .03], [1320, .09]],
+  unid: [[740, .16, "square", .11], [0, .05], [988, .16, "square", .11], [0, .05], [740, .16, "square", .11], [0, .05], [988, .24, "square", .11]],
+  known: [[660, .09], [0, .02], [523, .14]],
+  turn: [[1760, .06, "square", .09], [0, .04], [1760, .06, "square", .09], [0, .04], [1760, .06, "square", .09]],
+  rec: [[1568, .05]], sensor: [[440, .12, "triangle"], [0, .04], [554, .18, "triangle"]],
+  warn: [[220, .25, "sawtooth", .1], [0, .08], [220, .25, "sawtooth", .1]],
+  live: [[523, .1], [659, .1], [784, .1], [1047, .24]], end: [[784, .12], [523, .26]],
+};
+function beep(name) {
+  if (!Snd.tones || Snd.quiet) return;
+  try {
+    Snd.ctx = Snd.ctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (Snd.ctx.state === "suspended") Snd.ctx.resume();
+    let t = Snd.ctx.currentTime + 0.02;
+    for (const [f, d, type = "sine", v = 0.16] of TONES[name]) {
+      if (f) {
+        const o = Snd.ctx.createOscillator(), g = Snd.ctx.createGain();
+        o.type = type; o.frequency.value = f;
+        g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(v, t + 0.008); g.gain.setValueAtTime(v, t + d - 0.02); g.gain.linearRampToValueAtTime(0, t + d);
+        o.connect(g).connect(Snd.ctx.destination); o.start(t); o.stop(t + d + 0.01);
+      }
+      t += d;
+    }
+  } catch (e) { /* no audio device */ }
+}
+function say(text) {
+  if (!Snd.voice || Snd.quiet || !window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(text); u.rate = 1.05; u.pitch = 0.9; u.volume = 0.9;
+  speechSynthesis.speak(u);
+}
+const spokenBearing = az => String(Math.round(az) % 360).padStart(3, "0").split("").map(c => c === "0" ? "zero" : c).join(" ");
+const seen = { lock: {}, turns: {}, conn: {}, unid: new Set(), known: new Set(), rec: false, rf: false, sens: false, live: null, reports: null, mission: null };
+function alerts() {
+  if (seen.mission !== S.mission_id) { seen.mission = S.mission_id; seen.conn = {}; seen.lock = {}; }
+  S.daus.forEach(d => {
+    const l = d.lock, k = d.id;
+    if (l && seen.lock[k] !== l.id) { seen.lock[k] = l.id; seen.turns[k] = 0; beep("acquire"); }
+    if (!l) seen.lock[k] = null;
+    if (l) {
+      const uid = S.mission_id + k + l.id;
+      if (l.classification === "UNIDENTIFIED" && l.duration > 4 && !seen.unid.has(uid)) {
+        seen.unid.add(uid); beep("unid");
+        say(`Unidentified target. ${d.name.replace("-", " ")}. Bearing ${spokenBearing(l.az)}, elevation ${Math.round(l.el)}.`);
+        if (!Snd.quiet) { document.body.classList.add("flash"); setTimeout(() => document.body.classList.remove("flash"), 1600); }
+      } else if (l.classification !== "UNIDENTIFIED" && !seen.known.has(uid) && /^(AIRCRAFT|PLANET|STAR|SATELLITE|MOON|SUN)/.test(l.classification)) {
+        seen.known.add(uid); beep("known");
+      }
+      if (l.turns.length > (seen.turns[k] || 0)) { seen.turns[k] = l.turns.length; beep("turn"); say("Sharp turn."); }
+    }
+    if (seen.conn[k] === true && !d.connected) { beep("warn"); say(`${d.name.replace("-", " ")} video lost.`); }
+    seen.conn[k] = d.connected;
+  });
+  if (S.recording && !seen.rec) beep("rec");
+  seen.rec = S.recording;
+  if (S.rf.active && !seen.rf) { beep("sensor"); say("R F anomaly."); }
+  seen.rf = !!S.rf.active;
+  if (S.sensors.active && !seen.sens) { beep("sensor"); say("Sensor anomaly."); }
+  seen.sens = !!S.sensors.active;
+  if (seen.live !== null && seen.live !== S.live) beep(S.live ? "live" : "end");
+  seen.live = S.live;
+  // a session report appears a moment after END SESSION
+  if (seen.reports !== null && S.reports.length > seen.reports && !WALL) reportReady(S.reports.at(-1));
+  seen.reports = S.reports.length;
+  Snd.quiet = false;
+}
+function reportReady(r) {
+  $("#goTitle").textContent = "SESSION REPORT READY";
+  $("#goBody").innerHTML = `<div class="pfsum ok">${esc(r.id)}</div><div class="dim" style="font-size:13px;margin-top:10px">A one-page summary of the session —
+    every event with its thumbnail, what was tracked, and your log notes. It is saved in the project folder and listed under EVENTS.</div>`;
+  $("#goFoot").innerHTML = `<button class="btn big" data-close>CLOSE</button><a class="gobtn" href="/data/${r.path}" target="_blank" id="repOpen">OPEN REPORT</a>`;
+  $$("#goFoot [data-close]").forEach(b => b.onclick = () => modal(false));
+  $("#repOpen").onclick = () => modal(false);
+  modal(true);
+}
+// two independent switches: alert tones, and spoken callouts
+function sndLabel() {
+  $("#toneBtn").classList.toggle("on", Snd.tones);
+  $("#voiceBtn").classList.toggle("on", Snd.voice);
+  $("#toneBtn").textContent = Snd.tones ? "TONES ON" : "TONES OFF";
+  $("#voiceBtn").textContent = Snd.voice ? "VOICE ON" : "VOICE OFF";
+}
+$("#toneBtn").onclick = () => {
+  Snd.tones = !Snd.tones; localStorage.setItem("ufodapTones", Snd.tones ? "1" : "0"); sndLabel();
+  if (Snd.tones) beep("acquire");
+};
+$("#voiceBtn").onclick = () => {
+  Snd.voice = !Snd.voice; localStorage.setItem("ufodapVoice", Snd.voice ? "1" : "0"); sndLabel();
+  if (Snd.voice) say("Voice callouts on."); else if (window.speechSynthesis) speechSynthesis.cancel();
+};
+sndLabel();
+// night mode: an all-red display keeps eyes dark-adapted in the field
+const setNight = on => { document.documentElement.classList.toggle("night", on); $("#nightBtn").classList.toggle("on", on); localStorage.setItem("ufodapNight", on ? "1" : ""); };
+$("#nightBtn").onclick = () => setNight(!document.documentElement.classList.contains("night"));
+setNight(!!localStorage.getItem("ufodapNight"));
+$("#wallBtn").onclick = () => {
+  const w = window.open("/?wall=1", "ufodap_wall", "popup,width=1600,height=900");
+  if (!w) toast("The wall display was blocked. Open http://127.0.0.1:" + location.port + "/?wall=1 in a new window.");
+};
+if (WALL) setTimeout(() => toast("Wall display — drag this window to the second screen and press F11 for full screen"), 800);
+async function setRehearsal(on) {
+  if (S.live) return toast("End the live session first.");
+  toast(on ? "Starting rehearsal — everything simulated…" : "Ending rehearsal — back to your real setup…");
+  await fetch("/api/rehearsal", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ on }) });
+  if (on) setView("ops");
+}
+$("#rehPill").onclick = () => { if (confirm("End the rehearsal and return to your real cameras and sensors?")) setRehearsal(false); };
 
 // ---------------------------------------------------------------- cameras
 function buildCams(daus) {
@@ -61,7 +177,7 @@ function buildCams(daus) {
     <div class="panel cam c${i + 1} ${solo ? "solo" : ""}" id="cam-${d.id}" style="grid-column:${solo ? "1 / 3" : i + 1};grid-row:1">
       <div class="ph"><b>${esc(d.name)}</b><span>${esc(d.site_name)}</span>
         <div class="r"><span class="mode" data-f="mode"></span><span class="dim" data-f="src"></span></div></div>
-      <div class="video"><img data-src="/stream/${d.id}.mjpg?fps=20&m=${S.mission_id}" alt="">
+      <div class="video"><img data-src="${streamUrl(d.id, 20)}" alt="">
         <div class="hint">CLICK TO DESIGNATE TARGET</div></div>
       <div class="telem">
         <div><small>AZIMUTH</small><span data-f="az"></span></div><div><small>ELEVATION</small><span data-f="el"></span></div>
@@ -150,7 +266,7 @@ function renderTargets() {
         <span class="cls ${clsClass(l.classification)}">${esc(l.classification)}</span></div>
       <div class="kv">
         <div><small>AZIMUTH</small><span>${fx(l.az, 3)}°</span></div><div><small>ELEVATION</small><span>${fx(l.el, 3)}°</span></div>
-        <div><small>ANG. RATE</small><span>${fx(l.rate[2], 2)}°/s</span></div><div><small>SHARP TURNS</small><span style="color:${l.turns.length ? "var(--red)" : ""}">${l.turns.length}</span></div>
+        <div><small>ANG. RATE</small><span>${fx(l.rate[2], 2)}°/s</span></div><div><small>OFF CENTRE</small><span>${d.track_err ? fx(100 * Math.hypot(d.track_err[0], d.track_err[1]), 1) + "% of view" : "—"}</span></div><div><small>SHARP TURNS</small><span style="color:${l.turns.length ? "var(--red)" : ""}">${l.turns.length}</span></div>
       </div>
       <div class="ro">${RO.map(([k, n]) => `<span class="k">${n}</span>${roTag(ro[k])}<span class="d" title="${esc(ro[k]?.detail)}">${esc(ro[k]?.detail || "")}</span>`).join("")}</div>
     </div>`;
@@ -262,6 +378,7 @@ function renderSky(c, compact) {
   const [g, W, H] = fit(c);
   g.fillStyle = "#050b11"; g.fillRect(0, 0, W, H);
   const R = Math.min(W, H) / 2 - (compact ? 14 : 22), cx = W / 2, cy = H / 2;
+  if (R < 10) return;  // panel not laid out yet
   const P = (az, el) => { const r = R * (90 - Math.max(-5, el)) / 90, a = az * Math.PI / 180; return [cx + r * Math.sin(a), cy - r * Math.cos(a)]; };
   g.strokeStyle = "#15293a";
   [0, 30, 60].forEach(e => { g.beginPath(); g.arc(cx, cy, R * (90 - e) / 90, 0, 7); g.stroke(); });
@@ -274,6 +391,18 @@ function renderSky(c, compact) {
   if (compact) g.font = "9px Consolas";
   if (sun.el > -5) { const [x, y] = P(sun.az, sun.el); g.fillStyle = "#ffd166"; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); g.fillText("SUN", x + 9, y + 3); }
   if (moon.el > -5) { const [x, y] = P(moon.az, moon.el); g.fillStyle = "#cfd8dc"; g.beginPath(); g.arc(x, y, 6, 0, 7); g.fill(); g.fillText(`MOON ${fx(moon.illum * 100, 0)}%`, x + 9, y + 3); }
+  (S.sky.objects || []).forEach(o => {
+    if (o.el < 0) return;
+    const [x, y] = P(o.az, o.el), pl = o.kind === "planet";
+    g.fillStyle = pl ? "#ffcf8a" : "#8fa9bd"; g.beginPath(); g.arc(x, y, pl ? 3 : Math.max(1.2, 2.6 - o.mag * 0.7), 0, 7); g.fill();
+    if (pl || (!compact && o.mag < 1.0)) { g.fillStyle = pl ? "#ffcf8a" : "#5d7890"; g.fillText(o.name, x + 5, y + 3); }
+  });
+  (S.sky.sats || []).forEach(o => {
+    if (o.el < 0) return;
+    const [x, y] = P(o.az, o.el);
+    g.strokeStyle = "#e06cff"; g.strokeRect(x - 2, y - 2, 4, 4);
+    if (!compact && (o.sunlit !== false)) { g.fillStyle = "#b07cc4"; g.fillText(o.name, x + 5, y + 3); }
+  });
   S.aircraft.forEach(ac => {
     const s = ac.sites.A; if (!s || s.el < -2) return;
     const [x, y] = P(s.az, s.el); g.fillStyle = "#3ddc84"; g.fillRect(x - 2.5, y - 2.5, 5, 5); g.fillText(ac.flight, x + 6, y + 3);
@@ -287,7 +416,7 @@ function renderSky(c, compact) {
       const [tx, ty] = P(d.lock.az, d.lock.el); g.fillStyle = "#ff4d5e"; g.beginPath(); g.arc(tx, ty, 4, 0, 7); g.fill();
     }
   });
-  if (!compact) $("#skySub").textContent = `SUN ${fx(sun.el, 0)}° · MOON ${fx(moon.el, 0)}°`;
+  if (!compact) $("#skySub").textContent = `SUN ${fx(sun.el, 0)}° · MOON ${fx(moon.el, 0)}° · SATELLITES: ${S.sky.sat_status || "off"}`;
 }
 
 // ---------------------------------------------------------------- RF
@@ -371,7 +500,7 @@ function renderSensors() {
   $("#adsbStatus").textContent = `${S.adsb_status} · ${S.aircraft.length} AIRCRAFT`;
   $("#acTable").innerHTML = S.aircraft.slice().sort((a, b) => (a.sites.A?.range_m || 0) - (b.sites.A?.range_m || 0)).map(a => {
     const s = a.sites.A || {}; const hit = S.daus.some(d => d.lock?.classification === "AIRCRAFT " + a.flight);
-    return `<tr class="${hit ? "sel" : ""}"><td style="color:var(--green)">${esc(a.flight)}</td><td>${a.hex}</td><td>${Math.round(a.alt_ft).toLocaleString()}</td><td>${fx(a.gs_kt, 0)}</td>
+    return `<tr class="${hit ? "sel" : ""}"><td style="color:var(--green)">${esc(a.flight)}</td><td class="dim">${esc(a.src || "")}</td><td>${a.hex}</td><td>${Math.round(a.alt_ft).toLocaleString()}</td><td>${fx(a.gs_kt, 0)}</td>
       <td>${fx(a.track, 0)}</td><td>${fx(s.az, 1)}</td><td>${fx(s.el, 1)}</td><td>${fx(s.range_m / 1000, 1)}</td></tr>`;
   }).join("");
   $("#rfStatus").textContent = `${S.rf.status} · ${fx(S.rf.f_start, 0)}–${fx(S.rf.f_stop, 0)} MHz · TRIGGER +${S.rf.trigger_db} dB`;
@@ -382,15 +511,21 @@ function renderSensors() {
 function renderHeader() {
   const chip = (name, cls, val) => `<div class="chip ${cls}"><i></i>${name}${val ? " " + val : ""}</div>`;
   let h = S.daus.map(d => chip(d.name, d.connected && d.fps > 3 ? "ok" : "bad", d.simulated ? "SIM" : d.ptz_kind)).join("");
-  h += chip("ADS-B", S.adsb_status.startsWith("no") ? "bad" : "ok", S.aircraft.length);
-  h += chip("SDR", S.rf.active ? "warn" : (S.rf.status === "off" ? "" : "ok"));
-  h += chip("MSDAU", S.sensors.active ? "warn" : (S.sensors.status === "off" ? "" : "ok"));
+  const down = st => /^no |stopped/i.test(st);
+  h += chip("ADS-B", S.adsb_status === "off" ? "" : down(S.adsb_status) ? "bad" : "ok", S.adsb_status === "off" ? "" : S.aircraft.length);
+  h += chip("SDR", down(S.rf.status) ? "bad" : S.rf.active ? "warn" : (S.rf.status === "off" ? "" : "ok"));
+  h += chip("MSDAU", down(S.sensors.status) ? "bad" : S.sensors.active ? "warn" : (S.sensors.status === "off" ? "" : "ok"));
+  if (S.disk_free_gb < 10) h += chip("DISK", S.disk_free_gb < 3 ? "bad" : "warn", fx(S.disk_free_gb, 0) + " GB");
+  if (S.notify.error) h += chip("PUSH", "bad", "FAILED");
   h += chip("WX", S.weather.status.includes("error") ? "bad" : "ok");
   if (S.sim.active) h += chip("SIMULATION", "warn", S.sim.mode.toUpperCase());
   if (!S.ffmpeg) h += chip("RECORDER", "bad", "NO FFMPEG");
   $("#chips").innerHTML = h;
   $("#rec").classList.toggle("on", S.recording);
   if (S.event) $("#recText").textContent = `REC ${S.event.id} · ${fx(S.event.elapsed_s, 0)}s`;
+  $$("#chips .chip").forEach((c, i) => { c.title = [...S.daus.map(d => d.src_error || d.ptz_error || d.source), S.adsb_status, S.rf.status, S.sensors.status, S.weather.status][i] || ""; });
+  document.body.classList.toggle("rehearsal", !!S.rehearsal);
+  $("#rehPill").style.display = S.rehearsal ? "" : "none";
   // live / standby
   document.body.classList.toggle("live", S.live);
   $("#standbyPill").style.display = S.live ? "none" : "";
@@ -426,11 +561,14 @@ $("#markBtn").onclick = mark;
 // ---------------------------------------------------------------- events
 let evSig = "";
 function renderEvents() {
-  const sig = S.events.map(e => e.id).join() + [...subEvents].join(); if (sig === evSig) return; evSig = sig;
+  const sig = S.events.map(e => e.id).join() + [...subEvents].join() + S.reports.length; if (sig === evSig) return; evSig = sig;
+  $("#repList").innerHTML = S.reports.slice().reverse().map(r => `<a href="/data/${r.path}" target="_blank">${esc(r.id)}${r.events != null ? " · " + r.events + " events" : ""}</a>`).join("")
+    || `<span class="dim mono" style="font-size:11px">A report is written each time you end a live session.</span>`;
   $("#evCount").textContent = `${S.events.length} EVENTS`;
   const tagc = t => ({ UNID: "red", SHARPTURN: "red", TRI: "mag", ADSB: "green", SIM: "amber" }[t] || "dim");
   $("#evList").innerHTML = S.events.slice().reverse().map(e => `
-    <div class="ev ${selEvent === e.id ? "sel" : ""}" data-id="${e.id}">
+    <div class="ev ${selEvent === e.id ? "sel" : ""} ${e.thumb ? "hasthumb" : ""}" data-id="${e.id}">
+      ${e.thumb ? `<img class="evthumb" loading="lazy" src="/data/${e.dir}/thumb.jpg" alt="">` : ""}
       <div class="top"><span>${e.id}</span><label class="dim" onclick="event.stopPropagation()"><input type="checkbox" data-sub="${e.id}" ${subEvents.has(e.id) ? "checked" : ""}> SUBMIT</label></div>
       <div class="dim mono" style="font-size:11px">${e.start_utc.replace("T", " ").slice(0, 19)}Z · ${fx(e.duration_s, 0)}s · ${e.targets.length} target(s)</div>
       <div class="tags">${e.tags.map(t => `<span class="tag ${tagc(t)}">${t}</span>`).join("")}</div>
@@ -535,13 +673,22 @@ async function loadSettings() {
       <div><small>LOCATION</small><span>${esc(pj.location || "—")}</span></div></div></div>
     ${cams}
     <button class="btn big primary" id="runWiz" style="width:100%;margin:4px 0 2px">RUN SETUP WIZARD</button>
-    <div class="dim" style="font-size:11px">Cameras, GPS, project, mode and sensors are all set in the wizard. Changes apply without restarting.</div>
+    <div class="director" style="margin-top:6px">
+      <button class="btn big" id="toolsBtn" title="Aim, align to north, sky mode, focus and calibration">AIM · CALIBRATE · CAMERA TOOLS</button>
+      <button class="btn big" id="alertsBtn" title="Push alerts to phones, phone / tablet view">ALERTS · REMOTE VIEW</button>
+      <button class="btn big ${S?.rehearsal ? "warn" : ""}" id="rehBtn" title="Run the whole system on simulated cameras and sensors without touching your real setup">${S?.rehearsal ? "■ END REHEARSAL" : "▶ START REHEARSAL"}</button>
+      <a class="btn big" href="/api/diagnostics" title="Logs, settings (no passwords) and live readings in one zip, for troubleshooting">DOWNLOAD DIAGNOSTICS</a>
+    </div>
+    <div class="dim" style="font-size:11px">Cameras, GPS, project, mode and sensors are all set in the wizard. Rehearsal swaps in a simulated sky so you can practise GO LIVE, tracking and recording; your real settings are untouched.</div>
     ${S?.sim.active ? `<h4>SIMULATION DIRECTOR</h4><div class="director">
       <button class="btn big" data-s="anomaly">SPAWN ANOMALY</button><button class="btn big" data-s="aircraft">SPAWN AIRCRAFT</button>
       <button class="btn big" data-s="bird">SPAWN BIRD</button><button class="btn big" data-s="satellite">SPAWN SATELLITE</button>
       <button class="btn big" id="dRf">RF BURST</button><button class="btn big" id="dMag">MAGNETIC DISTURBANCE</button>
       <button class="btn big" id="dMode">TOGGLE DAY / NIGHT</button><button class="btn big" id="dRec">MANUAL RECORD (R)</button></div>` : ""}`;
   $("#runWiz").onclick = () => openWizard();
+  $("#toolsBtn").onclick = () => openWizardAt("aim");
+  $("#alertsBtn").onclick = () => openWizardAt("remote");
+  $("#rehBtn").onclick = () => setRehearsal(!S.rehearsal).then(() => setTimeout(() => { if (view === "setup") loadSettings(); }, 1500));
   $$("#setC [data-s]").forEach(b => b.onclick = () => api("sim_spawn", { kind: b.dataset.s }).then(() => toast("Spawned " + b.dataset.s)));
   if ($("#dRf")) {
     $("#dRf").onclick = () => api("rf_burst"); $("#dMag").onclick = () => api("sensor_disturb");
@@ -627,7 +774,8 @@ async function poll() {
   try {
     S = await (await fetch("/api/state")).json();
     if (camsBuilt !== S.mission_id && S.daus.length) buildCams(S.daus);
-    if (!S.setup_done && !autoWizard) { autoWizard = true; openWizard(); }
+    if (!S.setup_done && !autoWizard && !WALL && !S.rehearsal) { autoWizard = true; openWizard(); }
+    alerts();
     render();
   } catch (e) { $("#chips").innerHTML = `<div class="chip bad"><i></i>ENGINE OFFLINE — retrying</div>`; }
   setTimeout(poll, 250);

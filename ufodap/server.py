@@ -1,16 +1,22 @@
 """HTTP server for the UFO DAP UI: static files, MJPEG video, JSON API, data files."""
 import copy
+import hashlib
+import hmac
+import io
 import json
 import logging
 import mimetypes
 import os
 import posixpath
+import secrets
 import time
+import threading
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config as cfgmod
-from . import discovery, submission
+from . import discovery, notify, sdr, submission
 from .recorder import _redact
 
 log = logging.getLogger("ufodap.http")
@@ -18,7 +24,24 @@ WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("video/mp4", ".mp4")
 
-LIVE_SECTIONS = ("detect", "track", "follow", "record", "adsb", "rf", "sensors", "sim")
+LIVE_SECTIONS = ("detect", "track", "follow", "record", "adsb", "rf", "sensors", "sim", "catalog", "satellites",
+                 "notify")
+SETUP_SECTIONS = LIVE_SECTIONS + ("weather", "remote")
+LOCAL = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+SECRET = secrets.token_bytes(16)   # remote sign-ins last until UFO DAP restarts
+LOGIN_TRIES = {}
+
+PIN_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UFO DAP</title><style>body{background:#04070b;color:#d3e4ef;font:16px system-ui,sans-serif;display:flex;flex-direction:column;
+align-items:center;justify-content:center;height:100vh;margin:0;gap:14px}b{letter-spacing:6px;font-size:24px}
+input{font:28px monospace;width:190px;text-align:center;background:#050c13;border:1px solid #1f3d55;color:#fff;padding:10px;border-radius:4px;letter-spacing:6px}
+button{font:600 16px system-ui;padding:12px 30px;background:#159a50;border:0;border-radius:4px;color:#02150a;letter-spacing:2px}
+small{color:#ff4d5e;min-height:18px}</style></head><body><b>UFO DAP</b><span style="color:#6d879b">Remote view &middot; enter the PIN</span>
+<input id="p" inputmode="numeric" autocomplete="off" autofocus><button onclick="go()">CONNECT</button><small id="m"></small>
+<script>async function go(){const r=await fetch('/api/remote/login',{method:'POST',headers:{'Content-Type':'application/json'},
+body:JSON.stringify({pin:document.getElementById('p').value})});if(r.ok)location.href='/m';else document.getElementById('m').textContent=
+r.status==429?'Too many tries. Wait a minute.':'Wrong PIN';}
+document.getElementById('p').addEventListener('keydown',e=>{if(e.key==='Enter')go()});</script></body></html>"""
 
 
 def make_handler(app):
@@ -90,12 +113,51 @@ def make_handler(app):
             p = os.path.abspath(os.path.join(root, rel))
             return p if p.startswith(os.path.abspath(root)) else None
 
+        # ------------------------------------------------------------ remote access
+        def _token(self):
+            pin = str(app.cfg.get("remote", {}).get("pin", ""))
+            return hmac.new(SECRET, pin.encode(), hashlib.sha256).hexdigest()
+
+        def _remote(self):
+            return self.client_address[0] not in LOCAL
+
+        def _remote_ok(self):
+            """Remote devices need remote access switched on and the PIN cookie."""
+            rc = app.cfg.get("remote", {})
+            if not rc.get("enabled") or not str(rc.get("pin", "")):
+                return False
+            cookie = self.headers.get("Cookie") or ""
+            tok = next((c.split("=", 1)[1] for c in cookie.replace(" ", "").split(";") if c.startswith("ufodap=")), "")
+            return hmac.compare_digest(tok, self._token())
+
+        def _html(self, text, code=200, headers=()):
+            body = text.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in headers:
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
         # ------------------------------------------------------------ GET
         def do_GET(self):
             url = urllib.parse.urlparse(self.path)
             path, qs = url.path, urllib.parse.parse_qs(url.query)
             m = self.m
             try:
+                if self._remote():
+                    if not app.cfg.get("remote", {}).get("enabled"):
+                        return self.send_error(403)
+                    if not self._remote_ok():
+                        return self._html(PIN_PAGE) if not path.startswith("/api/") else self.send_error(401)
+                    if path in ("/", "/index.html"):
+                        path = "/m"
+                    if not (path == "/m" or path.startswith(("/static/", "/stream/", "/snapshot/", "/api/event/", "/data/"))
+                            or path == "/api/state"):
+                        return self.send_error(403)
+                if path == "/m":
+                    return self._file(os.path.join(WEB, "mobile.html"))
                 if path in ("/", "/index.html"):
                     return self._file(os.path.join(WEB, "index.html"))
                 if path.startswith("/static/"):
@@ -111,9 +173,14 @@ def make_handler(app):
                     self.end_headers()
                     return self.wfile.write(jpg or b"")
                 if path == "/api/state":
-                    return self._json(m.state())
+                    return self._json({**m.state(), "stream_port": getattr(app, "stream_port", None)})
                 if path == "/api/config":
-                    return self._json(_redact(app.cfg))
+                    return self._json(_redact(app.cfg, deep=False))
+                if path == "/api/netinfo":
+                    return self._json({"ips": discovery.local_ipv4(), "port": self.server.server_address[1],
+                                       "bound_all": self.server.server_address[0] in ("0.0.0.0", "")})
+                if path == "/api/diagnostics":
+                    return self._diagnostics()
                 if path == "/api/preflight":
                     return self._json(m.preflight())
                 if path == "/api/submissions":
@@ -153,11 +220,32 @@ def make_handler(app):
             m = self.m
             try:
                 body = self._body()
+                if self._remote():
+                    ip, now = self.client_address[0], time.time()
+                    if path == "/api/remote/login":
+                        tries = [t for t in LOGIN_TRIES.get(ip, []) if now - t < 60]
+                        if len(tries) >= 5:
+                            return self.send_error(429)
+                        rc = app.cfg.get("remote", {})
+                        if rc.get("enabled") and str(rc.get("pin", "")) and \
+                                hmac.compare_digest(str(body.get("pin", "")), str(rc["pin"])):
+                            m.say("REMOTE", f"device {ip} connected")
+                            return self._html("ok", headers=[("Set-Cookie", f"ufodap={self._token()}; Path=/; "
+                                                                           f"HttpOnly; SameSite=Strict")])
+                        LOGIN_TRIES[ip] = tries + [now]
+                        return self.send_error(401)
+                    # A signed-in remote device may only add a note to the log.
+                    if not (self._remote_ok() and path == "/api/cmd" and body.get("cmd") == "mark"):
+                        return self.send_error(403)
+                    body = {"cmd": "mark", "text": "[remote] " + str(body.get("text", ""))[:200]}
                 if path == "/api/cmd":
                     try:
                         res = m.command(body)
-                        if body.get("cmd") in ("align", "set_home") and res.get("ok", True):
+                        ok = res.get("ok", True)
+                        if body.get("cmd") in ("align", "set_home") and ok and not app.rehearsal:
                             self._persist_pointing(m, body.get("cam"))
+                        if body.get("cmd") == "calibrate" and body.get("action") == "apply" and ok and not app.rehearsal:
+                            cfgmod.save(app.cfg, app.cfg_path)
                         return self._json(res)
                     except (KeyError, ValueError, TypeError) as e:
                         return self._json({"ok": False, "error": str(e)}, 400)
@@ -165,6 +253,13 @@ def make_handler(app):
                     return self._json(self._set_config(body))
                 if path == "/api/discover":
                     return self._json(discovery.discover())
+                if path == "/api/dongles":
+                    return self._json(sdr.list_dongles())
+                if path == "/api/rehearsal":
+                    app.reload(rehearsal=bool(body.get("on")))
+                    return self._json({"ok": True, "rehearsal": app.rehearsal})
+                if path == "/api/notify/topic":
+                    return self._json({"ok": True, "topic": notify.new_topic()})
                 if path == "/api/probe":
                     return self._json(discovery.probe(body["ip"].strip(), body.get("user", ""),
                                                       body.get("password") or self._known_password(body["ip"]),
@@ -264,14 +359,46 @@ def make_handler(app):
                     if cam["ptz"].get("home"):
                         c["ptz"]["home"].update({k: float(v) for k, v in cam["ptz"]["home"].items()})
             for sec, keys in (body.get("modules") or {}).items():
-                if sec in LIVE_SECTIONS + ("weather",):
+                if sec in SETUP_SECTIONS:
                     for k, v in keys.items():
                         if k in cfg[sec]:
+                            old = cfg[sec][k]
+                            if isinstance(old, bool):
+                                v = bool(v)
+                            elif isinstance(old, (int, float)) and not isinstance(v, bool):
+                                try:
+                                    v = type(old)(float(v))
+                                except (TypeError, ValueError):
+                                    continue
                             cfg[sec][k] = v
             if body.get("finish"):
                 s["setup_done"] = True
             app.reload(cfg)
             return {"ok": True}
+
+        def _diagnostics(self):
+            """Zip of logs, settings (no secrets) and live state: everything needed to debug a hardware problem."""
+            m = self.m
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("config.json", json.dumps(_redact(app.cfg), indent=2))
+                z.writestr("state.json", json.dumps(m.state(), indent=2, default=str))
+                z.writestr("preflight.json", json.dumps(m.preflight(), indent=2))
+                z.writestr("dongles.json", json.dumps(sdr.list_dongles(), indent=2))
+                logdir = os.path.join(m.data_dir, "logs")
+                for name in sorted(os.listdir(logdir)) if os.path.isdir(logdir) else []:
+                    fp = os.path.join(logdir, name)
+                    if os.path.isfile(fp) and name.startswith("ufodap.log"):
+                        with open(fp, "rb") as f:
+                            f.seek(max(0, os.path.getsize(fp) - 2_000_000))
+                            z.writestr("logs/" + name, f.read())
+            body = buf.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", f'attachment; filename="ufodap-diagnostics-{time.strftime("%Y%m%d-%H%M%S")}.zip"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def _set_config(self, body):
             """Live-tune one setting: {"path": "detect.k_sigma", "value": 5.5}."""
@@ -290,6 +417,11 @@ def make_handler(app):
             elif isinstance(old, (int, float)):
                 val = type(old)(float(val))
             node[keys[-1]] = val
+            if self.m.cfg is not app.cfg:  # rehearsal runs on a copy: tune that too
+                n2 = self.m.cfg
+                for k in keys[:-1]:
+                    n2 = n2[k]
+                n2[keys[-1]] = val
             cfgmod.save(app.cfg, app.cfg_path)
             self.m.say("CFG", f"{body['path']} = {val}")
             return {"ok": True, "value": val}
@@ -298,8 +430,21 @@ def make_handler(app):
 
 
 def serve(app, host, port):
-    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    handler = make_handler(app)
+    httpd = ThreadingHTTPServer((host, port), handler)
     httpd.daemon_threads = True
+    # Live video goes out on a second port. Browsers allow only six connections to one address,
+    # and every video stream holds one open; with the wall display or the wizard preview running,
+    # video on the main port would leave none for commands.
+    app.stream_port = port
+    try:
+        vid = ThreadingHTTPServer((host, port + 1), handler)
+        vid.daemon_threads = True
+        vid.handle_error = lambda request, client_address: None
+        threading.Thread(target=vid.serve_forever, daemon=True, name="http-video").start()
+        app.stream_port = port + 1
+    except OSError as e:
+        log.warning("video port %d not available (%s); video shares the main port", port + 1, e)
 
     def quiet_errors(request, client_address):
         import sys

@@ -5,3 +5,8 @@ config/system.json
 config/*.tmp
 # Recorded data, logs, UI browser profile
 data/
+
+# Camera settings saved before sky mode changed them
+config/camera_backup_*.json
+# Third-party SDR programs (rtl-sdr tools, dump1090) are installed locally, not committed
+tools/

@@ -1,0 +1,422 @@
+"""Camera calibration: measure how the real camera behaves instead of assuming it.
+
+Moves the head in small known steps and measures how far the picture shifts:
+  angles   (Dahua only) fit ONVIF's abstract units to the camera's own degree readout
+  optics   true field of view at wide angle, pan/tilt direction, tilt scale
+  zoom     field of view at each zoom level (the zoom table)
+  speed    real degrees/second for a commanded speed, and how late the head and video respond
+
+Needs a scene with detail (horizon, buildings, trees, clouds or a good star field).
+Results are returned for review; nothing changes until apply() is called.
+"""
+import logging
+import math
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from . import geo
+
+log = logging.getLogger("ufodap.calibrate")
+
+
+class CalError(Exception):
+    pass
+
+
+class Calibrator(threading.Thread):
+    def __init__(self, dau, mission, steps=("angles", "optics", "zoom", "speed")):
+        super().__init__(daemon=True, name=f"cal-{dau.id}")
+        self.d, self.m, self.steps = dau, mission, steps
+        self.ptz, self.p = dau.ptz, dau.cam["ptz"]
+        self.progress, self.result = [], {}
+        self.state, self.error, self.cancel = "running", "", False
+        self.t0 = time.time()
+
+    # ------------------------------------------------------------ helpers
+    def note(self, msg, ok=True):
+        self.progress.append({"t": round(time.time() - self.t0, 1), "msg": msg, "ok": ok})
+        log.info("[%s] %s", self.d.id, msg)
+
+    def _check(self):
+        if self.cancel or not self.d.running:
+            raise CalError("cancelled")
+
+    def true_pose(self):
+        """(t, az, el, zoom) as last measured by the head, without command extrapolation."""
+        if hasattr(self.ptz, "hist") and self.ptz.hist:
+            return self.ptz.hist[-1]
+        p = self.ptz.status()
+        return time.time(), p["az"], p["el"], p["zoom"]
+
+    def settle(self, timeout=15.0, quiet=0.7):
+        """Wait until the head has stopped and a couple of fresh frames have arrived."""
+        t_end, last, still = time.time() + timeout, None, time.time()
+        while time.time() < t_end:
+            self._check()
+            _, az, el, z = self.true_pose()
+            cur = (round(az, 2), round(el, 2), round(z, 2))
+            if cur != last:
+                last, still = cur, time.time()
+            if time.time() - still >= quiet and not self.ptz.status().get("moving"):
+                break
+            time.sleep(0.05)
+        time.sleep(0.35)  # video lags the head
+        return self.frame()
+
+    def frame(self, n=4):
+        """Average of n fresh frames (averaging lifts faint stars out of the sensor noise)."""
+        acc = None
+        for _ in range(n):
+            n0, t_end = self.d.frame_no, time.time() + 3
+            while self.d.frame_no == n0 and time.time() < t_end:
+                time.sleep(0.005)
+            g = self.d.last_gray
+            if g is None:
+                raise CalError("no video from the camera")
+            g = cv2.resize(g, (640, 360), interpolation=cv2.INTER_AREA).astype(np.float32)
+            acc = g if acc is None else acc + g
+        return acc / n
+
+    def goto(self, az, el, zoom):
+        self.ptz.goto(az % 360.0, max(-5.0, min(89.0, el)), zoom)
+        time.sleep(0.25)
+
+    # ------------------------------------------------------------ run
+    def run(self):
+        d = self.d
+        was = (d.armed, d.follow)
+        d.calibrating, d.armed = True, False
+        if d.lock:
+            d.release(ignore=False, why="released for calibration")
+        _, az0, el0, z0 = self.true_pose()
+        self.home = (az0, el0, 1.0)
+        try:
+            self.note(f"starting at AZ {az0:.1f} EL {el0:.1f}; the camera will move")
+            self.goto(az0, el0, 1.0)
+            self.settle()
+            for step in self.steps:
+                self._check()
+                getattr(self, "step_" + step)()
+            self.state = "done"
+            self.note("calibration finished - review the results, then apply")
+        except CalError as e:
+            self.state, self.error = "failed", str(e)
+            self.note(f"stopped: {e}", ok=False)
+        except Exception as e:
+            log.exception("calibration")
+            self.state, self.error = "failed", f"{type(e).__name__}: {e}"
+            self.note(f"error: {e}", ok=False)
+        finally:
+            try:
+                self.ptz.stop()
+                self.goto(az0, el0, z0)
+            except Exception:
+                pass
+            time.sleep(1.0)
+            d.calibrating = False
+            d.armed, d.follow = was
+            d.det.reset()
+
+    # ------------------------------------------------------------ steps
+    def step_angles(self):
+        """Fit ONVIF units to the camera's own degree readout (Dahua)."""
+        if self.d.simulated or not hasattr(self.ptz, "client"):
+            return
+        from .dahua import Dahua, DahuaError
+        dh = Dahua.for_camera(self.d.cam)
+        if not dh.available():
+            self.note("camera has no Dahua angle readout; keeping the ONVIF angle mapping", ok=None)
+            return
+        x0, y0, _ = self.ptz.raw
+        pts = [(x, y0) for x in (-0.6, -0.2, 0.2, 0.6)] + [(x0, max(-1, min(1, y0 + dy))) for dy in (-0.15, 0.15)]
+        rows = []
+        for x, y in pts + [(x0, y0)]:
+            self._check()
+            with self.ptz.lock:
+                self.ptz.pending_abs = None
+            self.ptz.client.absolute_move(self.ptz.profile, x, y, self.ptz.raw[2])
+            time.sleep(0.4)
+            self.settle(timeout=20)
+            try:
+                pan, tilt, _ = dh.ptz_degrees()
+            except DahuaError as e:
+                raise CalError(f"could not read camera angles: {e}")
+            rx, ry, _ = self.ptz.raw
+            rows.append((rx, ry, pan, tilt))
+            self.note(f"  raw {rx:+.3f},{ry:+.3f} -> camera says pan {pan:.2f} tilt {tilt:.2f}")
+        rx = np.array([r[0] for r in rows]); ry = np.array([r[1] for r in rows])
+        pan = np.unwrap(np.radians([r[2] for r in rows])) * 180 / math.pi
+        tilt = np.array([r[3] for r in rows])
+        panrows = np.abs(ry - y0) < 0.02
+        ps, po = np.polyfit(rx[panrows], pan[panrows], 1)
+        ts, to = np.polyfit(ry, tilt, 1) if np.ptp(ry) > 0.05 else (self.p["tilt_scale"], self.p["tilt_offset"])
+        pres = float(np.max(np.abs(po + ps * rx[panrows] - pan[panrows])))
+        self.result["angles"] = {"pan_offset": round(float(po) % 360, 3), "pan_scale": round(float(ps), 3),
+                                 "tilt_offset": round(float(to), 3), "tilt_scale": round(float(ts), 3),
+                                 "fit_error_deg": round(pres, 3), "points": len(rows)}
+        self.note(f"angle fit: pan {ps:.2f} deg/unit, tilt {ts:.2f} deg/unit, worst error {pres:.2f} deg")
+        # use the new mapping for the rest of the run
+        self._saved_angles = {k: self.p[k] for k in ("pan_offset", "pan_scale", "tilt_offset", "tilt_scale")}
+        self.p.update({k: self.result["angles"][k] for k in self._saved_angles})
+        self.settle()
+
+    QUALITY = 5.0   # how many deviations the best fit must stand above the other candidates
+    PW, PH = 640, 360
+
+    @staticmethod
+    def _prep(img):
+        """High-pass (drops sky gradients and vignetting) then a light blur (widens the match peak)."""
+        return cv2.GaussianBlur(img - cv2.GaussianBlur(img, (0, 0), 6), (0, 0), 1.6)
+
+    def _score(self, A, B, pose_a, pose_b, hfov):
+        """How well frame A, re-projected for the head move pose_a -> pose_b at this FOV, matches frame B.
+
+        A pure head rotation maps one picture onto the other exactly (K R K^-1), field rotation
+        included, so this works anywhere in the sky and ignores anything fixed to the screen
+        (overlay text, hot pixels, vignetting).
+        """
+        w, h = self.PW, self.PH
+        f = w / 2 / math.tan(math.radians(hfov) / 2)
+        K = np.array([[f, 0, w / 2], [0, f, h / 2], [0, 0, 1.0]])
+        def M(az, el):
+            fw, r, u = geo.camera_basis(az, el)
+            return np.array([r, -np.asarray(u), fw])
+        Hm = K @ M(*pose_b) @ M(*pose_a).T @ np.linalg.inv(K)
+        Aw = cv2.warpPerspective(A, Hm, (w, h), flags=cv2.INTER_LINEAR, borderValue=0)
+        mask = cv2.warpPerspective(self._ones, Hm, (w, h), flags=cv2.INTER_NEAREST, borderValue=0) > 0.5
+        if mask.sum() < 0.2 * w * h:
+            return -1.0
+        a, b = Aw[mask], B[mask]
+        a = a - a.mean(); b = b - b.mean()
+        den = math.sqrt(float((a * a).sum()) * float((b * b).sum()))
+        return float((a * b).sum() / den) if den > 1e-6 else -1.0
+
+    def _fit(self, a, b, score, lo, hi, n=90):
+        """Maximise score(x) over [lo, hi] (log-spaced, then refined). Returns (x, quality)."""
+        A, B = self._prep(a), self._prep(b)
+        self._ones = np.ones((self.PH, self.PW), np.float32)
+        xs = np.exp(np.linspace(math.log(lo), math.log(hi), n))
+        sc = np.array([score(A, B, x) for x in xs])
+        k = int(sc.argmax())
+        rest = np.delete(sc, range(max(0, k - 3), min(n, k + 4)))
+        rest = rest[rest > -1]
+        q = float((sc[k] - np.median(rest)) / max(1e-4, rest.std())) if len(rest) > 8 and sc[k] > 0.05 else 0.0
+        x0, x1 = xs[max(0, k - 1)], xs[min(n - 1, k + 1)]
+        for _ in range(3):
+            fine = np.linspace(x0, x1, 9)
+            fs = [score(A, B, x) for x in fine]
+            m = int(np.argmax(fs))
+            x0, x1 = fine[max(0, m - 1)], fine[min(8, m + 1)]
+        return float((x0 + x1) / 2), q
+
+    def _measure_fov(self, zoom):
+        """Pan by a small known angle; find the FOV at which the two pictures line up.
+
+        Returns (hfov_deg, pan_reversed, quality, degrees moved).
+        """
+        _, az, el, _ = self.true_pose()
+        nominal = geo.hfov_from_cfg(self.p, zoom)
+        a = self.settle()
+        best = None
+        for frac in (0.10, 0.06, 0.16):  # retry with other step sizes if the match is unclear
+            step = frac * nominal / max(0.25, math.cos(math.radians(el)))
+            self.goto(az + step, el, zoom)
+            b = self.settle()
+            _, az2, el2, _ = self.true_pose()
+            moved = geo.wrap180(az2 - az)
+            self.goto(az, el, zoom)
+            if abs(moved) < step * 0.3:
+                raise CalError("the head did not move as commanded (check PTZ control)")
+            for sign in (1, -1):
+                hf, q = self._fit(a, b, lambda A, B, x: self._score(A, B, (az, el), (az + sign * moved, el2), x),
+                                  nominal * 0.5, min(150.0, nominal * 1.9))
+                if best is None or q > best[2]:
+                    best = (hf, sign < 0, q, moved)
+            if best[2] >= self.QUALITY:
+                break
+            a = self.settle()
+        if best[2] < self.QUALITY:
+            raise CalError(f"could not line the picture up at zoom {zoom:.0f}x - aim at a scene with more "
+                           f"detail (horizon, buildings, trees or a bright star field)")
+        return best
+
+    def step_optics(self):
+        _, az, el, _ = self.true_pose()
+        hfov, pan_reversed, resp, moved = self._measure_fov(1.0)
+        self.note(f"wide-angle field of view {hfov:.2f} deg (was {self.p['hfov_wide_deg']:.2f}), match quality {resp:.1f}")
+        if pan_reversed:
+            self.note("pan direction is reversed relative to the current mapping", ok=None)
+        # tilt: find the scale (and sign) of tilt movement that lines the pictures up
+        a = self.settle()
+        vfov = hfov * self.d.H / self.d.W
+        step = 0.14 * vfov * (1 if el < 70 else -1)
+        self.goto(az, el + step, 1.0)
+        b = self.settle()
+        _, _, el2, _ = self.true_pose()
+        cmd = el2 - el
+        self.goto(az, el, 1.0)
+        res = {"hfov_wide_deg": round(hfov, 3), "pan_reversed": bool(pan_reversed), "match_quality": round(resp, 1)}
+        best = (float("nan"), 0.0)
+        if abs(cmd) > 0.05:
+            for sign in (1, -1):
+                k, q = self._fit(a, b, lambda A, B, x: self._score(A, B, (az, el), (az, el + sign * x * cmd), hfov), 0.6, 1.6)
+                if q > best[1]:
+                    best = (sign * k, q)
+        ratio = best[0]
+        if best[1] < self.QUALITY or not math.isfinite(ratio):
+            self.note("could not measure tilt (not enough detail in the picture); tilt scale unchanged", ok=None)
+        else:
+            res["tilt_ratio"] = round(float(ratio), 4)
+            res["tilt_reversed"] = bool(ratio < 0)
+            self.note(f"tilt: commanded {cmd:+.2f} deg, picture moved {cmd * ratio:+.2f} deg (ratio {ratio:.3f})")
+        self.result["optics"] = res
+        self._hfov_meas = hfov
+
+    def step_zoom(self):
+        zmax = float(self.p["max_zoom"])
+        levels = [z for z in (1, 2, 4, 8, 16, 25, 32) if z < zmax * 0.98] + [zmax]
+        _, az, el, _ = self.true_pose()
+        table = [[1.0, round(getattr(self, "_hfov_meas", self.p["hfov_wide_deg"]), 3)]]
+        for z in levels[1:]:
+            self._check()
+            self.goto(az, el, z)
+            self.settle(timeout=20, quiet=1.2)
+            time.sleep(1.0)  # let autofocus finish
+            try:
+                hfov, _, resp, _ = self._measure_fov(z)
+            except CalError as e:
+                self.note(f"zoom {z:.0f}x: skipped ({str(e)[:70]})", ok=None)
+                continue
+            ideal = geo.hfov_for_zoom(table[0][1], z)
+            table.append([float(z), round(hfov, 4)])
+            self.note(f"zoom {z:.0f}x: field of view {hfov:.3f} deg (ideal lens {ideal:.3f}), quality {resp:.2f}")
+        self.goto(az, el, 1.0)
+        self.settle(timeout=20, quiet=1.0)
+        if len(table) >= 3:
+            self.result["zoom"] = {"zoom_table": table}
+        else:
+            self.note("zoom table not measured (too few zoom levels gave a clear picture shift)", ok=None)
+
+    @staticmethod
+    def _changed(ref, g):
+        """Size of the brightest changes between two frames (robust to sensor noise)."""
+        sm = lambda x: cv2.GaussianBlur(cv2.resize(x, (640, 360), interpolation=cv2.INTER_AREA).astype(np.float32), (0, 0), 1.2)
+        return float(np.percentile(np.abs(sm(g) - sm(ref)), 99.9))
+
+    def _run_axis(self, pan_dps, tilt_dps, secs=1.6):
+        """Drive at a commanded rate; return (measured dps, head lag s, video lag s)."""
+        self.settle()
+        ref = self.d.last_gray
+        noise = 0.0
+        for _ in range(4):  # how much a still picture changes frame to frame
+            time.sleep(0.12)
+            noise = max(noise, self._changed(ref, self.d.last_gray))
+        t_cmd = time.time()
+        _, az0, el0, _ = self.true_pose()
+        samples, t_img, t_head = [], None, None
+        while time.time() - t_cmd < secs:
+            self._check()
+            self.ptz.set_rates(pan_dps, tilt_dps, 0.0, hold=0.5)
+            t, az, el, _ = self.true_pose()
+            v = geo.wrap180(az - az0) if pan_dps else el - el0
+            samples.append((t, v))
+            if t_head is None and abs(v) > 0.08:
+                t_head = t
+            if t_img is None:
+                g = self.d.last_gray
+                if g is not None:
+                    if self._changed(ref, g) > max(2.5 * noise, noise + 6):
+                        t_img = time.time()
+            time.sleep(0.03)
+        self.ptz.stop()
+        ts = np.array([s[0] for s in samples]); vs = np.array([s[1] for s in samples])
+        mid = (ts > t_cmd + 0.6) & (ts < t_cmd + secs - 0.05)
+        uniq = np.unique(ts[mid])
+        if len(uniq) < 3:
+            raise CalError("head position did not update fast enough to measure speed")
+        rate = float(np.polyfit(ts[mid], vs[mid], 1)[0])
+        head_lag = (t_head - t_cmd) if t_head else None
+        return rate, head_lag, (t_img - t_cmd) if t_img else None
+
+    def step_speed(self):
+        _, az, el, _ = self.true_pose()
+        res, lags_h, lags_v = {}, [], []
+        for axis, speeds in (("pan", (10.0, 30.0)), ("tilt", (8.0, -8.0))):
+            gains = []
+            for sp in speeds:
+                self._check()
+                rate, hl, vl = self._run_axis(sp if axis == "pan" else 0.0, sp if axis == "tilt" else 0.0)
+                gains.append(rate / sp)
+                if hl is not None:
+                    lags_h.append(hl)
+                if vl is not None:
+                    lags_v.append(vl)
+                self.note(f"{axis} commanded {sp:+.0f} deg/s -> measured {rate:+.2f} deg/s")
+                self.goto(az, el, 1.0)
+                self.settle()
+            g = float(np.mean(gains))
+            res[f"{axis}_gain"] = round(g, 4)
+            res[f"{axis}_gains"] = [round(x, 3) for x in gains]
+            res[f"max_{axis}_dps"] = round(self.p[f"max_{axis}_dps"] * abs(g), 2)
+        if lags_h:
+            res["head_lag_s"] = round(float(np.median(lags_h)), 3)
+        if lags_v and not self.d.simulated:
+            # the picture shows the move later than the head reports it by the video delay
+            res["video_latency_s"] = round(max(0.0, min(2.0, float(np.median(lags_v)) - res.get("head_lag_s", 0.0)
+                                                         + self.d.video_latency)), 3)
+        self.note(f"speed: pan x{res['pan_gain']:.2f}, tilt x{res['tilt_gain']:.2f} of commanded; head lag "
+                  f"{res.get('head_lag_s', '?')} s, video delay {res.get('video_latency_s', 'n/a')} s")
+        self.result["speed"] = res
+
+    # ------------------------------------------------------------ results
+    def summary(self):
+        return {"cam": self.d.id, "state": self.state, "error": self.error, "progress": self.progress[-40:],
+                "result": self.result, "elapsed_s": round(time.time() - self.t0)}
+
+    def revert_trial(self):
+        if getattr(self, "_saved_angles", None):
+            self.p.update(self._saved_angles)
+            self._saved_angles = None
+
+    def apply(self):
+        """Write the measured values into the camera's settings. Returns the list of changes."""
+        p, r, ch = self.p, self.result, []
+        _, _, el_now, _ = self.true_pose()
+
+        def setv(k, v):
+            if p.get(k) != v:
+                ch.append(f"{k}: {p.get(k)} -> {v}")
+                p[k] = v
+        if "angles" in r:
+            self._saved_angles = None  # already live
+            ch.append(f"angle mapping fitted to the camera's degree readout ({r['angles']['fit_error_deg']} deg error)")
+        o = r.get("optics", {})
+        if o.get("hfov_wide_deg"):
+            setv("hfov_wide_deg", o["hfov_wide_deg"])
+        if o.get("pan_reversed"):
+            setv("pan_scale", -p["pan_scale"])
+            ch.append("pan direction flipped - re-align to north")
+        ratio = o.get("tilt_ratio")
+        if ratio and "angles" not in r and (ratio < 0 or abs(ratio - 1) > 0.03) and hasattr(self.ptz, "raw"):
+            raw_y = self.ptz.raw[1]
+            new_scale = round(p["tilt_scale"] * ratio, 3)
+            setv("tilt_offset", round(el_now - new_scale * raw_y, 3))
+            setv("tilt_scale", new_scale)
+        if "zoom" in r:
+            setv("zoom_table", r["zoom"]["zoom_table"])
+        s = r.get("speed", {})
+        for k in ("max_pan_dps", "max_tilt_dps"):
+            if s.get(k) and 0.2 < s[k] / p[k] < 5:
+                setv(k, s[k])
+        if s.get("head_lag_s") is not None:
+            setv("lag_s", s["head_lag_s"])
+        if s.get("video_latency_s") is not None:
+            if self.d.cam.get("video_latency_s") != s["video_latency_s"]:
+                ch.append(f"video_latency_s: {self.d.cam.get('video_latency_s')} -> {s['video_latency_s']}")
+            self.d.cam["video_latency_s"] = s["video_latency_s"]
+            self.d.video_latency = s["video_latency_s"]
+        p["calibrated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return ch
