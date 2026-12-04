@@ -60,8 +60,11 @@ Do steps 1–5 in daylight; step 6 needs the night sky.
    The camera moves by itself for about two minutes and measures its real field of view, zoom scale, pan/tilt
    direction, head speed, head lag and video delay. Review the numbers, then **USE THESE VALUES**.
    QUICK skips the zoom table. Nothing is saved until you accept.
-6. **Align to north (night):** centre the Moon, or a bright star/planet from the list, zoom in, press ALIGN.
-   Then point at the patch of sky to watch and **SET AS HOME**.
+6. **Align to north:** press **ALIGN FROM THE SUN / STARS**. By day (Sun 3–75° up, not behind cloud) the camera
+   finds the Sun, centres it at wide angle for a few seconds, then looks away; this sets north, and level in the
+   Sun's direction. On a clear night it recognises the bright stars and planets instead, which also measures any
+   lean of the mount. At twilight neither works: wait. By hand: centre the Moon, or a bright star/planet from the
+   list, zoom in, press ALIGN. Then point at the patch of sky to watch and **SET AS HOME**.
 7. **Rehearse:** *SETUP → START REHEARSAL* runs the whole system on a simulated sky without touching your
    settings. Practise GO LIVE, SPAWN ANOMALY, END SESSION, the report. *END REHEARSAL* returns to the real camera.
 8. **GO LIVE.** The pre-flight check lists anything that isn't ready.

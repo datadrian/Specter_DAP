@@ -416,9 +416,9 @@ function stepAim() {
       <button class="btn primary" data-sethome style="margin-left:auto">SET AS HOME</button>
     </div>
     <div class="align">
-      <b>ALIGN AUTOMATICALLY FROM THE STARS</b>
-      <p>On a clear night the camera looks around the whole sky for about a minute, recognises the bright stars and planets, and works out true north and level by itself. Run the lens calibration below first, and use SKY MODE with focus locked. The site position and the PC clock must be right.</p>
-      <div class="arow"><button class="btn primary" data-staralign>★ ALIGN FROM STARS</button><span class="dim">the camera will move · results appear under Calibration below</span></div>
+      <b>ALIGN AUTOMATICALLY FROM THE SKY</b>
+      <p>By day the camera finds the Sun, centres it for a few seconds at wide angle, and works out true north from it. On a clear night it looks around the whole sky for about a minute, recognises the bright stars and planets, and works out north and level (including any lean of the mount). It picks whichever the sky allows; at twilight, wait. Run the lens calibration below first. The site position and the PC clock must be right.</p>
+      <div class="arow"><button class="btn primary" data-staralign>${S.sky.sun && S.sky.sun.el > 3 ? "☀ ALIGN FROM THE SUN" : "★ ALIGN FROM THE STARS"}</button><span class="dim">the camera will move · results appear under Calibration below</span></div>
     </div>
     ${d.simulated ? `<div class="dim" style="padding:8px 2px">Simulated cameras are already aligned to true north. Point it at the part of the sky you want to watch and press SET AS HOME.</div>` : `
     <div class="align">
@@ -431,7 +431,7 @@ function stepAim() {
       <div class="arow"><span class="dim">or a bright star / planet you can recognise:</span>
         <select data-star>${S.sky.objects.filter(o => o.el > 8).slice(0, 14).map(o => `<option value="${esc(o.name)}">${esc(o.name)} · az ${o.az.toFixed(0)}° el ${o.el.toFixed(0)}°</option>`).join("") || "<option value=''>none above the horizon</option>"}</select>
         <button class="btn" data-align="star">ALIGN TO IT</button></div>
-      <p class="dim" style="font-size:11px">Never point at the Sun for long: it can damage the camera sensor.</p>
+      <p class="dim" style="font-size:11px">Never point at the Sun for long by hand, and never zoomed in: it can damage the camera sensor. The automatic Sun alignment above stays at wide angle and looks away within seconds.</p>
     </div>
     <div class="align">
       <b>PREPARE THE CAMERA FOR SKY WORK</b>
@@ -484,7 +484,7 @@ function stepAim() {
     });
     $("[data-staralign]", el).onclick = async () => {
       if (S.cal[d.id]) await api("calibrate", { cam: d.id, action: "discard" });
-      const r = await api("calibrate", { cam: d.id, action: "start", steps: ["stars"] });
+      const r = await api("calibrate", { cam: d.id, action: "start", steps: ["sky"] });
       if (!r.ok) toast(r.error || "could not start");
     };
     $("[data-cal]", el).onclick = async e => {
@@ -525,6 +525,8 @@ function calHtml(d) {
     return `${log}<div class="calres">
       ${r.stars ? cell("STARS RECOGNISED", r.stars.n + " · " + r.stars.stars.slice(0, 8).map(esc).join(", ")) : ""}
       ${r.stars ? cell("NORTH / LEVEL CORRECTION", `${r.stars.d_az >= 0 ? "+" : ""}${r.stars.d_az.toFixed(2)}° · ${r.stars.d_el >= 0 ? "+" : ""}${r.stars.d_el.toFixed(2)}° (fit ${r.stars.rms_deg.toFixed(2)}°)`) : ""}
+      ${r.sun ? cell("SUN CENTRED AT", `AZ ${r.sun.sun_az.toFixed(2)}° · EL ${r.sun.sun_el.toFixed(2)}° (${r.sun.n} readings within ${r.sun.spread_deg.toFixed(2)}°)`) : ""}
+      ${r.sun ? cell("NORTH / LEVEL CORRECTION", `${r.sun.d_az >= 0 ? "+" : ""}${r.sun.d_az.toFixed(2)}° · ${r.sun.d_el >= 0 ? "+" : ""}${r.sun.d_el.toFixed(2)}° (level towards the Sun only)`) : ""}
       ${r.stars && r.stars.level_deg !== null ? cell("MOUNT LEAN", `${r.stars.level_deg.toFixed(1)}° low towards ${r.stars.level_toward}°`) : ""}
       ${o.hfov_wide_deg ? cell("FIELD OF VIEW (WIDE)", o.hfov_wide_deg.toFixed(2) + "°") : ""}
       ${o.hfov_wide_deg ? cell("PAN / TILT DIRECTION", (o.pan_reversed ? "pan reversed" : "pan normal") + " · " + (o.tilt_reversed ? "tilt reversed" : "tilt normal")) : ""}

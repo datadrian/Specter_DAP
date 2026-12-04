@@ -83,6 +83,12 @@ class SimWorld:
             self._n_bg = len(self.star_bright)
         return self._real
 
+    def sun_azel(self, t):
+        """Where the real Sun is for the first site and the clock (drawn in day mode)."""
+        from . import sunfix
+        site = next(iter(self.cfg["sites"].values()))
+        return sunfix.sun_position(t, site["lat"], site["lon"])
+
     # ----------------------------------------------------------------- spawns
     def _id(self):
         i = self.next_id
@@ -423,6 +429,21 @@ class SimCameraSource(threading.Thread):
                         xx = np.clip(xi[big] + dx, 0, w - 1)
                         yy = np.clip(yi[big] + dy, 0, h - 1)
                         img[yy, xx] = np.maximum(img[yy, xx].astype(np.float32), col[big] * 0.45).astype(np.uint8)
+        else:
+            s_az, s_el = self.world.sun_azel(t)
+            p = geo.dir_to_pixel(geo.dir_from_azel(s_az, s_el), w, h, pose["az"], pose["el"], hfov) if s_el > -1 else None
+            if p is not None and -w < p[0] < 2 * w and -h < p[1] < 2 * h:
+                # A saturated disc 0.53 deg across, with glare round it and a flare streak off to one side.
+                r = max(2.5, math.radians(0.265) * fp)
+                yy, xx = np.mgrid[0:h, 0:w]
+                d2 = ((xx - p[0]) ** 2 + (yy - p[1]) ** 2).astype(np.float32)
+                glow = 150.0 * np.exp(-d2 / (2 * (5 * r) ** 2))
+                img = np.clip(img.astype(np.float32) + glow[..., None], 0, 255)
+                cv2.line(img, (int(p[0]), int(p[1])), (int(p[0] + 9 * r), int(p[1] + 5 * r)), (255, 255, 255),
+                         max(1, int(r / 3)), cv2.LINE_AA)
+                cv2.circle(img, (int(round(p[0] * 16)), int(round(p[1] * 16))), int(round(r * 16)), (255, 255, 255),
+                           -1, cv2.LINE_AA, shift=4)
+                img = img.astype(np.uint8)
         for oid, kind, pos, vel, size, phase, *_ in self.world.snapshot():
             rel = pos - self.site
             rng = float(np.linalg.norm(rel))

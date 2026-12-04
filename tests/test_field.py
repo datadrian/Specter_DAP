@@ -287,6 +287,82 @@ class StarAlignment(unittest.TestCase):
             self.assertAlmostEqual(gy, y, delta=0.3)
 
 
+class SunAlignment(unittest.TestCase):
+    def test_sun_height_at_the_solstice(self):
+        """At 40 N on the June solstice the Sun peaks at 90 - 40 + 23.44 deg."""
+        from ufodap import sunfix
+        t0 = utc(2024, 6, 20, 12, 0, 0)
+        top = max(sunfix.sun_position(t0 + 60 * k, 40.0, -97.0)[1] for k in range(24 * 60))
+        self.assertAlmostEqual(top, 73.44, delta=0.1)
+
+    def test_finds_the_centre_of_the_sun_despite_glare(self):
+        from ufodap import sunfix
+        rng = np.random.default_rng(5)
+        img = np.clip(rng.normal(150, 4, (720, 1280)), 0, 255).astype(np.float32)
+        yy, xx = np.mgrid[0:720, 0:1280]
+        x0, y0, r = 812.4, 301.7, 6.0
+        img += 90 * np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * (4 * r) ** 2))
+        img[(xx - x0) ** 2 + (yy - y0) ** 2 <= r * r] = 255
+        img[int(y0) - 1:int(y0) + 2, int(x0):int(x0) + 70] = 255          # flare streak off one side
+        s = sunfix.find_sun(np.clip(img, 0, 255))
+        self.assertIsNotNone(s)
+        self.assertAlmostEqual(s["x"], x0, delta=0.6)
+        self.assertAlmostEqual(s["y"], y0, delta=0.6)
+        self.assertFalse(s["partial"])
+
+    def test_no_sun_or_a_blown_out_picture_is_refused(self):
+        from ufodap import sunfix
+        self.assertIsNone(sunfix.find_sun(np.full((360, 640), 180.0)))                 # plain sky
+        self.assertIsNone(sunfix.find_sun(np.full((360, 640), 255.0)))                 # all white
+        speck = np.full((360, 640), 120.0); speck[100, 200] = 255
+        self.assertIsNone(sunfix.find_sun(speck))                                      # a glint
+        edge = np.full((360, 640), 120.0); edge[150:170, 0:8] = 255
+        self.assertTrue(sunfix.find_sun(edge)["partial"])
+
+    def test_finds_north_from_the_sun_in_the_simulator(self):
+        """A head whose north is 47 deg out and tilt 0.8 deg out, looking at the simulated Sun."""
+        from unittest import mock
+        from ufodap import sunfix
+        cfg = config.deep_merge(config.DEFAULT, {"sim": {"aircraft": 0, "mode": "day"}})
+        world = SimWorld(cfg, {"A": np.zeros(3)})
+        world.objects = []
+        src = SimCameraSource(world, np.zeros(3), SimPTZ(cfg["cameras"][0]), 1280, 720, 15, "t")
+        p = cfg["cameras"][0]["ptz"]
+        hfov = geo.hfov_from_cfg(p, 1.0)
+        ERR_AZ, ERR_EL = 47.0, 0.8
+
+        class Head:
+            az, el = 300.0, 20.0
+            def goto(self, az, el, zoom=None): self.az, self.el = az % 360, el
+            def status(self): return {"az": self.az, "el": self.el, "zoom": 1.0, "moving": False}
+            def stop(self): pass
+
+        class Dau:
+            simulated, site_id, running, n, id = False, next(iter(cfg["sites"])), True, 0, "cam1"
+            @property
+            def frame_no(self):
+                self.n += 1
+                return self.n
+            @property
+            def last_gray(self):
+                pose = {"az": (head.az + ERR_AZ) % 360, "el": head.el + ERR_EL, "hfov": hfov, "zoom": 1, "moving": False}
+                return cv2.cvtColor(src.render(time.time(), pose), cv2.COLOR_BGR2GRAY)
+
+        head = Head()
+        cal = Calibrator.__new__(Calibrator)
+        cal.d, cal.ptz, cal.p = Dau(), head, p
+        cal.m = type("M", (), {"cfg": cfg, "world": world})()
+        cal.progress, cal.result, cal.cancel, cal.t0 = [], {}, False, time.time()
+        cal.home = (300.0, 20.0, 1.0)
+        cal.settle = lambda **k: None
+        with mock.patch.object(sunfix, "sun_position", lambda t, lat, lon: (140.0, 35.0)):
+            cal.step_sun()
+        r = cal.result["sun"]
+        self.assertAlmostEqual(r["d_az"], ERR_AZ, delta=0.08)
+        self.assertAlmostEqual(r["d_el"], ERR_EL, delta=0.08)
+        self.assertEqual((head.az, head.el), (300.0, 20.0))          # looked away from the Sun afterwards
+
+
 class SensorUnit(unittest.TestCase):
     """Reply layout as sent by a real unit (values shortened)."""
     SENSORS = {"available": True, "time": "11-19-26 11:36:56 UTC  Satellites: 04", "triggered": False,

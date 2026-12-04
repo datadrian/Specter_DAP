@@ -179,6 +179,113 @@ class Calibrator(threading.Thread):
             self.note(f"the mount leans {r['level_deg']:.1f} deg, low side towards bearing {r['level_toward']} - "
                       f"level it for accurate pointing all round the sky", ok=None)
 
+    # ------------------------------------------------------------ the Sun
+    def _site(self):
+        site = self.m.cfg["sites"][self.d.site_id]
+        return site["lat"], site["lon"]
+
+    def step_sky(self):
+        """Align from the Sun by day and from the stars at night, whichever the sky allows now."""
+        from . import sunfix
+        lat, lon = self._site()
+        _, el = sunfix.sun_position(time.time(), lat, lon)
+        if self.d.simulated:
+            world = getattr(self.m, "world", None)
+            use_sun = bool(world and world.mode == "day")
+        elif el >= sunfix.MIN_EL:
+            use_sun = True
+        elif el <= -8.0:
+            use_sun = False
+        else:
+            raise CalError(f"twilight (the Sun is {el:+.0f} deg): too bright for stars and the Sun is too low - "
+                           f"try again once it is dark, or once the Sun is {sunfix.MIN_EL:.0f} deg up")
+        self.note("daytime: aligning from the Sun" if use_sun else "night: aligning from the stars")
+        (self.step_sun if use_sun else self.step_stars)()
+
+    def _look_for_sun(self, sunfix, hfov):
+        """Point at the spot, wait for the picture, and look for the Sun. Returns (hit, t, az, el, w, h)."""
+        self.settle(quiet=0.5)
+        img = self.frame_full(n=2)
+        t, paz, pel, _ = self.true_pose()
+        h, w = img.shape
+        return sunfix.find_sun(img), time.time(), paz, pel, w, h
+
+    def step_sun(self):
+        """Find the Sun, centre it, and compare the camera's pointing with where the Sun really is."""
+        from . import sunfix
+        lat, lon = self._site()
+        s_az, s_el = sunfix.sun_position(time.time(), lat, lon)
+        if s_el < sunfix.MIN_EL:
+            raise CalError(f"the Sun is {'below the horizon' if s_el < 0 else f'only {s_el:.1f} deg up'} - "
+                           f"it must be at least {sunfix.MIN_EL:.0f} deg up (at night, align from the stars)")
+        if s_el > sunfix.MAX_EL:
+            raise CalError(f"the Sun is nearly overhead ({s_el:.0f} deg up), where north cannot be read from it "
+                           f"accurately - try again when it is below {sunfix.MAX_EL:.0f} deg")
+        hfov = geo.hfov_from_cfg(self.p, 1.0)
+        vfov = hfov * 9 / 16
+        self.note(f"the Sun should be at AZ {s_az:.1f} EL {s_el:.1f}; looking for it at wide angle "
+                  f"(the camera only looks at it for a few seconds)")
+        # Start where the Sun should be; if north is badly off, walk round the horizon at its height.
+        step = 0.75 * hfov / max(0.3, math.cos(math.radians(s_el)))
+        n = int(math.ceil(360.0 / step))
+        offs = [0.0] + [s * k * 360.0 / n for k in range(1, n // 2 + 1) for s in (1, -1)][:n - 1]
+        heights = [s_el] + [e for e in (s_el + 0.8 * vfov, s_el - 0.8 * vfov) if sunfix.MIN_EL - 2 < e < 88]
+        shots = [(s_az + o, e) for e in heights for o in offs]
+        hit = None
+        try:
+            for i, (az, el) in enumerate(shots):
+                self._check()
+                self.goto(az, el, 1.0)
+                look = self._look_for_sun(sunfix, hfov)
+                if look[0]:
+                    hit = look
+                    break
+                if i and i % 4 == 0:
+                    self.note(f"{i} places looked at, no Sun yet")
+            if not hit:
+                raise CalError("could not find the Sun - is it behind cloud, a building or trees? "
+                               "(also check the site position and the PC clock)")
+            if i:
+                self.note(f"found the Sun {geo.wrap180(shots[i][0] - s_az):+.0f} deg from where the camera "
+                          f"expected it - north is well off")
+            # Centre it: lens errors are smallest in the middle of the picture.
+            for _ in range(5):
+                s, _, paz, pel, w, h = hit
+                if abs(s["x"] - w / 2) < 3 and abs(s["y"] - h / 2) < 3 and not s["partial"]:
+                    break
+                az, el = geo.pixel_to_azel(s["x"], s["y"], w, h, paz, pel, hfov)
+                self.goto(az, el, 1.0)
+                look = self._look_for_sun(sunfix, hfov)
+                if not look[0]:
+                    raise CalError("lost the Sun while centring it (cloud?) - try again")
+                hit = look
+            # Measure a few times and keep the middle answer.
+            rows = []
+            for _ in range(3):
+                s, t, paz, pel, w, h = self._look_for_sun(sunfix, hfov)
+                if not s or s["partial"]:
+                    continue
+                m_az, m_el = geo.pixel_to_azel(s["x"], s["y"], w, h, paz, pel, hfov)
+                t_az, t_el = sunfix.sun_position(t, lat, lon)
+                rows.append(sunfix.correction(m_az, m_el, t_az, t_el) + (t_az, t_el, s["r"]))
+        finally:
+            self.goto(*self.home)                          # look away from the Sun straight away
+        if not rows:
+            raise CalError("the Sun would not hold still in the picture (cloud?) - try again")
+        d_az = float(np.median([r[0] for r in rows]))
+        d_el = float(np.median([r[1] for r in rows]))
+        spread = max(max(abs(geo.wrap180(r[0] - d_az)) for r in rows), max(abs(r[1] - d_el) for r in rows))
+        res = {"ok": True, "d_az": round(geo.wrap180(d_az), 3), "d_el": round(d_el, 3), "n": len(rows),
+               "sun_az": round(rows[-1][2], 2), "sun_el": round(rows[-1][3], 2),
+               "spread_deg": round(spread, 3), "disc_px": round(2 * rows[-1][4], 1)}
+        self.result["sun"] = res
+        self.note(f"Sun centred at AZ {res['sun_az']:.2f} EL {res['sun_el']:.2f} ({len(rows)} readings agree to "
+                  f"{spread:.2f} deg)")
+        self.note(f"north is off by {res['d_az']:+.2f} deg, level by {res['d_el']:+.2f} deg",
+                  ok=True if abs(res["d_az"]) < 30 else None)
+        self.note("the Sun gives one direction only: level is checked towards the Sun, not all round "
+                  "(a night-time star alignment also measures any lean of the mount)", ok=None)
+
     # ------------------------------------------------------------ steps
     def step_angles(self):
         """Fit ONVIF units to the camera's own degree readout (Dahua)."""
@@ -449,14 +556,14 @@ class Calibrator(threading.Thread):
             if p.get(k) != v:
                 ch.append(f"{k}: {p.get(k)} -> {v}")
                 p[k] = v
-        st = r.get("stars")
+        st = r.get("stars") or r.get("sun")
         if st and self.d.simulated:
             ch.append(f"simulated camera is already aligned (measured {st['d_az']:+.2f} / {st['d_el']:+.2f} deg)")
         elif st:
             setv("north_offset_deg", round((p["north_offset_deg"] + st["d_az"]) % 360.0, 3))
             setv("tilt_offset", round(p["tilt_offset"] + st["d_el"], 3))
             p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        if set(r) <= {"stars"}:
+        if set(r) <= {"stars", "sun"}:
             return ch
         if "angles" in r:
             self._saved_angles = None  # already live
