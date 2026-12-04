@@ -689,6 +689,23 @@ class Mission:
             if not d.follow:
                 d.ptz.stop()
             self.say(d.name, f"PTZ follow {'ON' if d.follow else 'OFF'}")
+        elif cmd == "manual":
+            d.manual = bool(c.get("value", not d.manual))
+            if d.manual:
+                if d.lock:
+                    d.release(ignore=False, why="operator took manual control")
+                d.ptz.stop()
+            self.say(d.name, "MANUAL control: the operator steers, tracking is paused" if d.manual
+                     else "TRACKING control: the camera locks and follows targets")
+        elif cmd == "aim":
+            if d.calibrating:
+                return {"ok": False, "error": "calibration is running"}
+            az = float(c["az"]) % 360.0 if c.get("az") is not None else d.pose["az"]
+            el = max(-5.0, min(89.5, float(c["el"]))) if c.get("el") is not None else d.pose["el"]
+            zoom = c.get("zoom")
+            if zoom is not None:
+                zoom = max(1.0, min(float(d.cam["ptz"].get("max_zoom", 25.0)), float(zoom)))
+            d.ptz.goto(az, el, zoom)
         elif cmd == "auto_zoom":
             d.auto_zoom = bool(c.get("value", not d.auto_zoom))
         elif cmd == "debug":

@@ -271,13 +271,20 @@ class OnvifPTZ:
     def _v_to_rate(self, v, axis):
         p = self.p
         if axis == "pan":
-            return v * p["max_pan_dps"] * (1 if p["pan_scale"] > 0 else -1)
-        return v * p["max_tilt_dps"] * (1 if p["tilt_scale"] > 0 else -1)
+            return v * p["max_pan_dps"] * self._rate_sign("pan")
+        return v * p["max_tilt_dps"] * self._rate_sign("tilt")
+
+    def _rate_sign(self, axis):
+        """+1 when a positive speed command turns the head right / up (the ONVIF convention).
+
+        This is separate from the position readout: a Dahua head counts its pan and tilt position backwards
+        (negative pan_scale / tilt_scale) yet still moves right and up for positive speeds."""
+        return -1 if float(self.p.get(f"{axis}_rate_sign", 1)) < 0 else 1
 
     def set_rates(self, pan_dps, tilt_dps, zoom_rate=0.0, hold=0.5):
         p = self.p
-        vx = pan_dps / p["max_pan_dps"] * (1 if p["pan_scale"] > 0 else -1)
-        vy = tilt_dps / p["max_tilt_dps"] * (1 if p["tilt_scale"] > 0 else -1)
+        vx = pan_dps / p["max_pan_dps"] * self._rate_sign("pan")
+        vy = tilt_dps / p["max_tilt_dps"] * self._rate_sign("tilt")
         vz = max(-1.0, min(1.0, zoom_rate))
         clamp = lambda v: max(-1.0, min(1.0, v))
         with self.lock:

@@ -408,3 +408,9 @@ a.gobtn { text-decoration: none; display: inline-flex; align-items: center; }
 .red { color: var(--red); } .amber { color: var(--amber); }
 .calres .rv { grid-template-columns: 150px 1fr; }
 .howto b { display: inline; }
+
+/* manual camera control with the mouse */
+.cam.manual .video { cursor: grab; }
+.cam.manual .video .hint { color: var(--amber, #ffb020); }
+.cam .mode.MANUAL { color: var(--amber, #ffb020); }
+.cam [data-c="manual"].on { background: var(--amber, #ffb020); color: #111; border-color: var(--amber, #ffb020); }

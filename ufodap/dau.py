@@ -34,6 +34,7 @@ class DAU(threading.Thread):
         self.lock = None
         self.pending_lock = None
         self.no_autolock_until = 0.0
+        self.manual = False              # operator is steering by hand: no auto-lock, no follow, no return home
         self.ignored_tracks = set()
         self.skip_hex = {}
         self.cue_hint = None
@@ -65,6 +66,8 @@ class DAU(threading.Thread):
 
     # ------------------------------------------------------------ commands
     def lock_at(self, x, y):
+        if self.manual:
+            return
         self.pending_lock = (float(x), float(y))
 
     def release(self, ignore=True, why="released by operator"):
@@ -82,6 +85,8 @@ class DAU(threading.Thread):
             if self.lock.misses > 0:
                 return "COAST"
             return "FOLLOW" if self.follow else "TRACK"
+        if self.manual:
+            return "MANUAL"
         return "SEARCH" if self.armed else "STANDBY"
 
     def preroll(self):
@@ -147,7 +152,7 @@ class DAU(threading.Thread):
             self.lock = TargetLock(x, y, ts, source="manual")
             self.lock.add_azel(ts, *geo.pixel_to_azel(x, y, W, H, pose["az"], pose["el"], hfov))
             self.mission.on_lock_start(self, self.lock)
-        if self.lock is None and self.armed and not self.calibrating and ts > self.no_autolock_until:
+        if self.lock is None and self.armed and not self.manual and not self.calibrating and ts > self.no_autolock_until:
             best = self._pick_candidate(ts)
             if best:
                 self.lock = TargetLock(best.x, best.y, ts, best.w, best.h, best.vx, best.vy, "auto", best)
@@ -158,7 +163,7 @@ class DAU(threading.Thread):
         lk = self.lock
         if lk:
             self._update_lock(lk, ts, gray, pose)
-        elif self.follow and not self.went_home and not self.calibrating                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
+        elif self.follow and not self.manual and not self.went_home and not self.calibrating                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
             self.ptz.go_home()
             self.went_home = True
 
@@ -320,6 +325,7 @@ class DAU(threading.Thread):
             "reconnects": getattr(self.source, "reconnects", 0), "src_error": getattr(self.source, "error", ""),
             "calibrating": self.calibrating, "calibrated": self.cam["ptz"].get("calibrated_utc"),
             "track_err": self.track_err if lk else None,
+            "manual": self.manual, "max_zoom": float(self.cam["ptz"].get("max_zoom", 25.0)),
             "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view,
             "mode": self.mode_label(),
             "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),

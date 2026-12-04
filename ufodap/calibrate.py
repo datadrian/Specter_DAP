@@ -476,6 +476,9 @@ class Calibrator(threading.Thread):
         if "zoom" in r:
             setv("zoom_table", r["zoom"]["zoom_table"])
         s = r.get("speed", {})
+        for axis in ("pan", "tilt"):
+            if s.get(f"{axis}_gain", 1) < -0.2:        # the head went the other way: flip the speed direction
+                setv(f"{axis}_rate_sign", -int(p.get(f"{axis}_rate_sign", 1)))
         for k in ("max_pan_dps", "max_tilt_dps"):
             if s.get(k) and 0.2 < s[k] / p[k] < 5:
                 setv(k, s[k])

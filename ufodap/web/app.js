@@ -178,13 +178,15 @@ function buildCams(daus) {
       <div class="ph"><b>${esc(d.name)}</b><span>${esc(d.site_name)}</span>
         <div class="r"><span class="mode" data-f="mode"></span><span class="dim" data-f="src"></span></div></div>
       <div class="video"><img data-src="${streamUrl(d.id, 20)}" alt="">
-        <div class="hint">CLICK TO DESIGNATE TARGET</div></div>
+        <div class="hint" data-f="hint">CLICK TO DESIGNATE TARGET</div></div>
       <div class="telem">
         <div><small>AZIMUTH</small><span data-f="az"></span></div><div><small>ELEVATION</small><span data-f="el"></span></div>
         <div><small>ZOOM</small><span data-f="zoom"></span></div><div><small>FOV H</small><span data-f="fov"></span></div>
         <div><small>VIDEO</small><span data-f="fps"></span></div><div><small>DETECTOR</small><span data-f="det"></span></div>
       </div>
       <div class="ctrl">
+        <button class="btn" data-c="manual" title="Steer the camera yourself with the mouse: drag to pan, scroll to zoom. Tracking is paused while this is on">MANUAL</button>
+        <span class="sep"></span>
         <button class="btn" data-c="arm" title="Automatic detection and lock">AUTO-DETECT</button>
         <button class="btn" data-c="follow" title="Move the camera to keep the target centred">FOLLOW</button>
         <button class="btn" data-c="auto_zoom" title="Zoom in on a held target">AUTO-ZOOM</button>
@@ -206,16 +208,61 @@ function buildCams(daus) {
     const el = $("#cam-" + d.id);
     const img = $("img", el);
     if (view === "ops") img.src = img.dataset.src;
+    // Mouse on the picture. Scroll zooms. In MANUAL: drag pans (the sky follows the mouse), a click centres
+    // that point. Otherwise a click designates a target.
+    const live = () => S.daus.find(x => x.id === d.id) || d;
+    const geom = () => {
+      const r = img.getBoundingClientRect(), [W, H] = d.proc_res;
+      const s = Math.min(r.width / W, r.height / H);
+      return { r, s, W, H, ox: (r.width - W * s) / 2, oy: (r.height - H * s) / 2 };
+    };
+    let lastAim = 0, aimTimer = null, drag = null, dragged = false, zt = null, ztTimer = null;
+    const aim = body => {                                   // at most ~8 commands a second, the last one always sent
+      clearTimeout(aimTimer);
+      const send = () => { lastAim = Date.now(); api("aim", { cam: d.id, ...body }); };
+      const wait = 120 - (Date.now() - lastAim);
+      if (wait <= 0) send(); else aimTimer = setTimeout(send, wait);
+    };
+    img.draggable = false;
+    img.addEventListener("wheel", ev => {
+      ev.preventDefault();
+      const n = live();
+      if (n.calibrating) return;
+      zt = Math.max(1, Math.min(n.max_zoom || 25, (zt ?? n.pose.zoom) * (ev.deltaY < 0 ? 1.2 : 1 / 1.2)));
+      clearTimeout(ztTimer); ztTimer = setTimeout(() => { zt = null; }, 2500);
+      aim({ zoom: +zt.toFixed(2) });
+    }, { passive: false });
+    img.onpointerdown = ev => {
+      const n = live();
+      if (!n.manual || ev.button !== 0) return;
+      const g = geom();
+      drag = { x: ev.clientX, y: ev.clientY, az: n.pose.az, el: n.pose.el, dpp: n.pose.hfov / (g.W * g.s) };
+      dragged = false;
+      img.setPointerCapture(ev.pointerId);
+      ev.preventDefault();
+    };
+    img.onpointermove = ev => {
+      if (!drag) return;
+      const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+      if (!dragged && Math.hypot(dx, dy) < 4) return;
+      dragged = true;
+      img.style.cursor = "grabbing";
+      const c = Math.max(0.17, Math.cos(drag.el * Math.PI / 180));
+      aim({ az: drag.az - dx * drag.dpp / c, el: drag.el + dy * drag.dpp });
+    };
+    img.onpointerup = img.onpointercancel = () => { drag = null; img.style.cursor = ""; };
     img.onclick = ev => {
-      const r = img.getBoundingClientRect();
-      const [W, H] = d.proc_res;
-      const s = Math.min(r.width / W, r.height / H), ox = (r.width - W * s) / 2, oy = (r.height - H * s) / 2;
-      api("lock_at", { cam: d.id, x: (ev.clientX - r.left - ox) / s, y: (ev.clientY - r.top - oy) / s });
+      const n = live(), g = geom();
+      const x = (ev.clientX - g.r.left - g.ox) / g.s, y = (ev.clientY - g.r.top - g.oy) / g.s;
+      if (!n.manual) return api("lock_at", { cam: d.id, x, y });
+      if (dragged) { dragged = false; return; }
+      const dpp = n.pose.hfov / g.W, c = Math.max(0.17, Math.cos(n.pose.el * Math.PI / 180));
+      aim({ az: n.pose.az + (x - g.W / 2) * dpp / c, el: n.pose.el - (y - g.H / 2) * dpp });
     };
     $$("[data-c]", el).forEach(b => b.onclick = () => {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
-      if (["arm", "follow", "auto_zoom", "debug"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
+      if (["arm", "follow", "auto_zoom", "debug", "manual"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
     });
     const hold = (btn, payload) => {
@@ -241,6 +288,8 @@ function updateCams() {
     f("fps").textContent = `${fx(d.fps, 0)} fps`; f("det").textContent = `${d.candidates} / ${d.confirmed}`;
     f("det").title = `candidates / confirmed · noise σ ${d.noise_sigma} · threshold ${d.threshold}`;
     const set = (c, on) => $(`[data-c="${c}"]`, el).classList.toggle("on", on);
+    set("manual", d.manual); el.classList.toggle("manual", !!d.manual);
+    f("hint").textContent = d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
     set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug);
     $('[data-c="release"]', el).disabled = !d.lock;
     const cue = $('[data-c="cue"]', el); if (cue) cue.disabled = !d.lock;
@@ -307,6 +356,60 @@ function renderTri() {
 }
 
 // ---------------------------------------------------------------- tactical map
+// Map background. Tiles come straight from the map service to this browser, so the service sees roughly
+// where the site is. GRID needs no internet and sends nothing.
+const MAP_LAYERS = {
+  streets: { name: "STREETS", max: 19, by: "© OpenStreetMap contributors", url: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png` },
+  satellite: { name: "SATELLITE", max: 18, by: "Imagery © Esri and its sources", url: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}` },
+  terrain: { name: "TERRAIN", max: 16, by: "© OpenTopoMap (CC-BY-SA), © OpenStreetMap contributors", url: (z, x, y) => `https://tile.opentopomap.org/${z}/${x}/${y}.png` },
+  grid: { name: "GRID" },
+};
+let mapLayer = MAP_LAYERS[localStorage.getItem("ufodapMap")] ? localStorage.getItem("ufodapMap") : "streets";
+const mapTiles = new Map();
+function mapTile(layer, z, x, y) {
+  const key = `${layer}/${z}/${x}/${y}`;
+  let t = mapTiles.get(key);
+  if (!t) {
+    if (mapTiles.size > 400) for (const k of [...mapTiles.keys()].slice(0, 150)) mapTiles.delete(k);
+    t = new Image(); t.referrerPolicy = "origin"; t.src = MAP_LAYERS[layer].url(z, x, y);
+    mapTiles.set(key, t);
+  }
+  return t.complete && t.naturalWidth ? t : null;
+}
+// Draws the tiles behind the tactical overlay. Returns true if any tile was drawn.
+function drawMapTiles(g, W, H, P, sc, cx0, cy0) {
+  const L = MAP_LAYERS[mapLayer], o = Object.values(S.sites).find(s => !s.enu[0] && !s.enu[1]) || Object.values(S.sites)[0];
+  if (!L.url || !o) return false;
+  const mLat = 110574, mLon = 111320 * Math.cos(o.lat * Math.PI / 180);
+  const toE = lon => o.enu[0] + (lon - o.lon) * mLon, toN = lat => o.enu[1] + (lat - o.lat) * mLat;
+  const lat = o.lat + (cy0 - o.enu[1]) / mLat, lon = o.lon + (cx0 - o.enu[0]) / mLon;
+  const dpr = window.devicePixelRatio || 1;
+  const z = Math.max(2, Math.min(L.max, Math.round(Math.log2(156543.03 * Math.cos(lat * Math.PI / 180) * sc * dpr))));
+  const n = 2 ** z, halfE = W / 2 / sc, halfN = H / 2 / sc;
+  const tx = ln => (ln + 180) / 360 * n, ty = la => (1 - Math.asinh(Math.tan(la * Math.PI / 180)) / Math.PI) / 2 * n;
+  const lonOf = x => x / n * 360 - 180, latOf = y => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / n))) * 180 / Math.PI;
+  const x0 = Math.floor(tx(lon - halfE / mLon)), x1 = Math.floor(tx(lon + halfE / mLon));
+  const y0 = Math.floor(ty(lat + halfN / mLat)), y1 = Math.floor(ty(lat - halfN / mLat));
+  if ((x1 - x0 + 1) * (y1 - y0 + 1) > 80) return false;
+  let any = false;
+  for (let x = x0; x <= x1; x++) for (let y = Math.max(0, y0); y <= Math.min(n - 1, y1); y++) {
+    const im = mapTile(mapLayer, z, ((x % n) + n) % n, y); if (!im) continue;
+    const [px0, py0] = P(toE(lonOf(x)), toN(latOf(y))), [px1, py1] = P(toE(lonOf(x + 1)), toN(latOf(y + 1)));
+    g.drawImage(im, px0, py0, px1 - px0 + 0.6, py1 - py0 + 0.6); any = true;
+  }
+  if (any) {
+    g.fillStyle = mapLayer === "satellite" ? "rgba(3,8,13,.35)" : "rgba(3,8,13,.55)"; g.fillRect(0, 0, W, H);   // keep the overlay readable
+    g.font = "9px Consolas"; const tw = g.measureText(L.by).width;
+    g.fillStyle = "rgba(0,0,0,.6)"; g.fillRect(W - tw - 8, H - 13, tw + 8, 13);
+    g.fillStyle = "#9db2c2"; g.fillText(L.by, W - tw - 4, H - 3);
+  }
+  return any;
+}
+function setMapLayer(k) {
+  mapLayer = k; localStorage.setItem("ufodapMap", k);
+  $("#mapLayer").textContent = "MAP: " + MAP_LAYERS[k].name;
+}
+
 function renderMap() {
   const c = $("#map"); const [g, W, H] = fit(c);
   g.fillStyle = "#050b11"; g.fillRect(0, 0, W, H);
@@ -315,13 +418,14 @@ function renderMap() {
   const cx0 = sites.reduce((a, s) => a + s.enu[0], 0) / sites.length, cy0 = sites.reduce((a, s) => a + s.enu[1], 0) / sites.length;
   const sc = Math.min(W, H) / 2 / (mapHalfKm * 1000);
   const P = (e, n) => [W / 2 + (e - cx0) * sc, H / 2 - (n - cy0) * sc];
+  const tiled = drawMapTiles(g, W, H, P, sc, cx0, cy0);
   // grid + rings
-  g.strokeStyle = "#0e1f2c"; g.lineWidth = 1;
+  g.strokeStyle = tiled ? "rgba(120,170,200,.10)" : "#0e1f2c"; g.lineWidth = 1;
   const step = mapHalfKm > 30 ? 10000 : mapHalfKm > 12 ? 5000 : mapHalfKm > 5 ? 2000 : 1000;
   for (let x = Math.floor((cx0 - mapHalfKm * 1500) / step) * step; x < cx0 + mapHalfKm * 1500; x += step) { const [px] = P(x, 0); g.beginPath(); g.moveTo(px, 0); g.lineTo(px, H); g.stroke(); }
   for (let y = Math.floor((cy0 - mapHalfKm * 1500) / step) * step; y < cy0 + mapHalfKm * 1500; y += step) { const [, py] = P(0, y); g.beginPath(); g.moveTo(0, py); g.lineTo(W, py); g.stroke(); }
   g.strokeStyle = "#173247"; g.fillStyle = "#3c5366"; g.font = "10px Consolas";
-  for (let k = 1; k <= 4; k++) { const r = mapHalfKm * 1000 * k / 4 * sc; g.beginPath(); g.arc(W / 2, H / 2, r, 0, 7); g.stroke(); g.fillText(`${fx(mapHalfKm * k / 4, 0)} km`, W / 2 + 3, H / 2 - r + 11); }
+  for (let k = 1; k <= 4; k++) { const r = mapHalfKm * 1000 * k / 4 * sc; g.beginPath(); g.arc(W / 2, H / 2, r, 0, 7); g.stroke(); g.fillText(`${fx(mapHalfKm * k / 4, mapHalfKm < 4 ? 1 : 0)} km`, W / 2 + 3, H / 2 - r + 11); }
   // sweep (cosmetic)
   const a = (performance.now() / 4000) % 1 * Math.PI * 2;
   const grd = g.createConicGradient(a - Math.PI / 2, W / 2, H / 2);
@@ -369,9 +473,12 @@ function renderMap() {
   g.fillStyle = "#6d879b"; g.font = "bold 11px Bahnschrift"; g.fillText("N", W - 18, 18);
   g.strokeStyle = "#6d879b"; g.beginPath(); g.moveTo(W - 14, 34); g.lineTo(W - 14, 22); g.stroke();
 }
-$("#mapZoomIn").onclick = () => { mapHalfKm = Math.max(2, mapHalfKm / 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, 0) + " km"; };
-$("#mapZoomOut").onclick = () => { mapHalfKm = Math.min(80, mapHalfKm * 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, 0) + " km"; };
+$("#mapZoomIn").onclick = () => { mapHalfKm = Math.max(0.5, mapHalfKm / 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, mapHalfKm < 2 ? 1 : 0) + " km"; };
+$("#mapZoomOut").onclick = () => { mapHalfKm = Math.min(80, mapHalfKm * 1.5); $("#mapRange").textContent = fx(mapHalfKm * 2, mapHalfKm < 2 ? 1 : 0) + " km"; };
 $("#mapRange").textContent = mapHalfKm * 2 + " km";
+$("#mapLayer").onclick = () => { const k = Object.keys(MAP_LAYERS); setMapLayer(k[(k.indexOf(mapLayer) + 1) % k.length]); };
+setMapLayer(mapLayer);
+$("#map").addEventListener("wheel", e => { e.preventDefault(); $(e.deltaY < 0 ? "#mapZoomIn" : "#mapZoomOut").click(); }, { passive: false });
 
 // ---------------------------------------------------------------- sky dome
 function renderSky(c, compact) {

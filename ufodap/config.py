@@ -42,6 +42,9 @@ def _camera(cid, name, site, home_az, password=""):
             "tilt_scale": -132.06,
             "zoom_min_raw": 0.04,
             "north_offset_deg": 0.0,
+            # +1: a positive speed command turns right / up (ONVIF convention). Calibration flips it if not.
+            "pan_rate_sign": 1,
+            "tilt_rate_sign": 1,
             "max_pan_dps": 100.0,
             "max_tilt_dps": 60.0,
             # Seconds between a move command and the head responding (measured by calibration).
