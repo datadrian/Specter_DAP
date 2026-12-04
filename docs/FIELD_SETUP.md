@@ -12,7 +12,7 @@ Work through it top to bottom the first time.
 | **sgp4** (Python package) | Names satellites (ISS, Starlink…) | `pip install sgp4` |
 | **Zadig** | Gives Windows the driver RTL-SDR dongles need | zadig.akeo.ie — see step 2. Skip it if the dongles already work in another SDR program on this PC |
 | **RTL-SDR driver library** | `rtlsdr.dll` and `libusb-1.0.dll`: dongle detection and the RF sweep use them directly | From any rtl-sdr Windows release, or copy them from another SDR program. Put both in `C:\ufodap\tools\` (a sub-folder is fine). `rtl_test.exe` / `rtl_power.exe` are not needed |
-| **dump1090** (or readsb) | Decodes aircraft from the ADS-B dongle | Any Windows build that accepts `--device-index N --net` (for example the MalcolmRobb or gvanem builds). Put `dump1090.exe` and its DLLs in `C:\ufodap\tools\` |
+| **dump1090** (optional) | Not needed: UFO DAP decodes aircraft from the dongle itself. Only if you prefer it | Put `dump1090.exe` in `C:\ufodap\tools\` and set `adsb.decoder` to `dump1090` in `config\system.json` |
 | **ntfy** app (phone) | Push alerts | App Store / Google Play, free, no account |
 
 `C:\ufodap\tools\` is not part of the repository; UFO DAP searches it (and its sub-folders, and PATH) for the
@@ -34,8 +34,9 @@ One dongle listens to aircraft (1090 MHz antenna), the other sweeps the RF spect
 4. Choose **BOTH** for aircraft if the site has internet: the dongle gives instant local data, the online
    feed fills in aircraft your antenna can't see. The air-traffic table shows where each one came from (SDR / NET).
 
-UFO DAP starts and stops dump1090 itself. If you already run a decoder, leave it running — UFO DAP
-uses anything that serves BaseStation data on port 30003.
+Aircraft decoding is built in: UFO DAP tunes the ADS-B dongle to 1090 MHz and decodes callsign, altitude,
+position and speed itself. An aircraft appears once its position is known, a few seconds after it is first
+heard. If you already run your own decoder (anything serving BaseStation data on port 30003), UFO DAP uses that instead.
 
 If a dongle or tool is missing, the header chip turns red (`NO SDR`, `no feed`) and the pre-flight
 check says why. UFO DAP never quietly swaps in simulated data when you asked for a real source.
@@ -153,4 +154,4 @@ on the first real session.
 | Follow gains | Tuned on an ideal simulated head | Table above |
 | Video delay default (0.3 s) | Real value depends on codec settings and network | Calibration measures it |
 | RF sweep on a real dongle | Tested with a stand-in dongle only; levels are uncalibrated and a full 24–1700 MHz sweep takes several seconds | RF status line shows seconds per sweep |
-| dump1090 start-up | Builds differ in command-line options | ADS-B status line; run your own decoder if needed |
+| Built-in aircraft decoder | Checked against published reference messages and synthetic radio signals, not yet a live antenna | ADS-B status line shows messages per second; ONLINE or BOTH is the fallback |

@@ -74,7 +74,7 @@ The setup wizard (SETUP → RUN SETUP WIZARD) covers all of it:
 * **Aim & Align**: SKY MODE (removes on-screen text, turns off the camera's own tracking and tours),
   focus lock, alignment to the Moon or a named star/planet, and **calibration**, which measures the real
   field of view, zoom table, pan/tilt direction, head speed, head lag and video delay.
-* **Aircraft (ADS-B)**: `receiver` (a second RTL-SDR dongle; UFO DAP runs dump1090), `online`
+* **Aircraft (ADS-B)**: `receiver` (a second RTL-SDR dongle, decoded by the built-in Mode S decoder in `modes.py`), `online`
   (adsb.lol with airplanes.live as backup — free, no API key, position rounded to ~1 km), `hybrid`, `sim` or `off`.
 * **RF**: a wideband sweep on its own dongle (`rf.device_index`), straight through `rtlsdr.dll` in `tools/` — no rtl_power needed.
 * **Sky catalogue**: bright stars, planets and the Moon are named offline; satellites need

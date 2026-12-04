@@ -132,6 +132,8 @@ DEFAULT = {
         "source": "sim",
         # Which RTL-SDR dongle decodes ADS-B (the RF sweep uses rf.device_index).
         "device_index": 1,
+        # "auto": built-in decoder when rtlsdr.dll is in tools/, else dump1090; "builtin"; "dump1090"
+        "decoder": "auto",
         "gain": "",
         "manage_decoder": True,
         "decoder_exe": "",

@@ -523,7 +523,7 @@ function stepSensors() {
         (["receiver", "hybrid"].includes(W.mod.adsb) ? `<div class="form" style="margin-top:6px"><div class="row" style="max-width:420px;align-items:end">
             <div><label>ADS-B DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.adsb_dev"></div>
             <div><button class="btn" id="dongleBtn">DETECT DONGLES</button></div></div></div>
-          <div class="dim" style="font-size:11px;margin-top:4px">Your own 1090 MHz antenna: works with no internet and sees aircraft the moment they transmit. UFO DAP starts the decoder for you.</div>${dongleHtml()}` : "")
+          <div class="dim" style="font-size:11px;margin-top:4px">Your own 1090 MHz antenna: works with no internet and sees aircraft the moment they transmit. The decoder is built in — nothing else to install.</div>${dongleHtml()}` : "")
         + (["online", "hybrid"].includes(W.mod.adsb) ? `<div class="dim" style="font-size:11px;margin-top:4px">Free community feed (adsb.lol, backup airplanes.live) — no account or API key. Sends this site's position rounded to about 1 km. A few seconds behind real time.</div>` : ""))}
       ${row("RF SPECTRUM (SDR)", "Watches 24–1700 MHz for unusual radio activity.", seg("rf", [["sim", "SIMULATED"], ["rtl_power", "SDR DONGLE"], ["off", "OFF"]]),
         (W.mod.rf === "rtl_power" ? `<div class="form" style="margin-top:6px;max-width:200px"><label>RF DONGLE NUMBER</label><input type="number" min="0" max="7" data-w="mod.rf_dev"></div>` : "")
@@ -550,7 +550,7 @@ function stepSensors() {
 function dongleHtml() {
   const g = W.dongles; if (!g) return "";
   const t = g.tools || {};
-  const miss = [!t.library && !(t.rtl_test && t.rtl_power) && "rtlsdr.dll + libusb-1.0.dll", !t.adsb_decoder && "dump1090.exe (or readsb.exe) for ADS-B from a dongle"].filter(Boolean);
+  const miss = [!t.library && !(t.rtl_test && t.rtl_power) && "rtlsdr.dll + libusb-1.0.dll", !t.library && !t.adsb_decoder && "dump1090.exe (or readsb.exe) for ADS-B from a dongle"].filter(Boolean);
   return `<div class="dongles">${(g.devices || []).map(x => `<div><b>DONGLE ${x.index}</b> ${esc(x.name)} <span class="dim">serial ${esc(x.serial || "—")}</span></div>`).join("")
     || `<div class="amber">${esc(g.error || "No dongles found.")}</div>`}
     ${miss.length ? `<div class="amber">Missing from C:\\ufodap\\tools: ${miss.join(", ")} — see docs/FIELD_SETUP.md.</div>` : ""}</div>`;

@@ -3,4 +3,4 @@ opencv-python>=4.8
 # optional:
 #   sgp4       - names satellites (pip install sgp4)
 #   pyserial   - serial sensor package
-# not Python: rtlsdr.dll + libusb-1.0.dll and dump1090 in tools/ (see docs/FIELD_SETUP.md)
+# not Python: rtlsdr.dll + libusb-1.0.dll in tools/ (see docs/FIELD_SETUP.md)

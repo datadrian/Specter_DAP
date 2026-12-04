@@ -126,6 +126,99 @@ class Calibration(unittest.TestCase):
         self.assertGreater(q_ok, q_rev + 3)
 
 
+def modulate(messages, n_samples=120000, amp=40.0, noise=4.0, seed=3):
+    """Turn Mode S messages into the raw I/Q bytes a dongle would deliver (2 MS/s), at random offsets."""
+    rng = np.random.default_rng(seed)
+    mag = np.zeros(n_samples, np.float32)
+    slots = np.linspace(2000, n_samples - 2000, len(messages) + 1)[:-1].astype(int)
+    for at, msg in zip(slots, messages):
+        at += int(rng.integers(0, 900))
+        mag[[at, at + 2, at + 7, at + 9]] = 1.0                      # preamble
+        bits = np.unpackbits(np.frombuffer(msg, np.uint8))
+        mag[at + 16 + 2 * np.arange(112) + (1 - bits)] = 1.0         # 1 = pulse first, 0 = pulse second
+    ph = rng.uniform(0, 2 * np.pi)
+    i = amp * mag * np.cos(ph) + rng.normal(0, noise, n_samples)
+    q = amp * mag * np.sin(ph) + rng.normal(0, noise, n_samples)
+    raw = np.empty(2 * n_samples, np.uint8)
+    raw[0::2] = np.clip(i + 127.5, 0, 255)
+    raw[1::2] = np.clip(q + 127.5, 0, 255)
+    return raw.tobytes()
+
+
+class BuiltInAdsb(unittest.TestCase):
+    """Reference messages are the worked examples from "The 1090 MHz Riddle" (J. Sun)."""
+    CALL = bytes.fromhex("8D4840D6202CC371C32CE0576098")
+    EVEN = bytes.fromhex("8D40621D58C382D690C8AC2863A7")
+    ODD = bytes.fromhex("8D40621D58C386435CC412692AD6")
+    VEL = bytes.fromhex("8D485020994409940838175B284F")
+
+    def test_checksum_accepts_real_messages_and_rejects_damage(self):
+        from ufodap import modes
+        for m in (self.CALL, self.EVEN, self.ODD, self.VEL):
+            self.assertEqual(modes.syndrome(m), 0)
+        bad = bytearray(self.CALL)
+        bad[6] ^= 0x10
+        self.assertNotEqual(modes.syndrome(bad), 0)
+        self.assertEqual(modes.FIX[modes.syndrome(bad)], 6 * 8 + 3)   # and it knows which bit
+
+    def test_fields_match_the_published_values(self):
+        from ufodap import modes
+        d = modes.ModeSDecoder()
+        d._update(self.CALL, 100.0)
+        d._update(self.EVEN, 100.0)
+        d._update(self.ODD, 101.0)
+        d._update(self.VEL, 101.0)
+        self.assertEqual(d.ac["4840D6"]["flight"], "KLM1023")
+        a = d.ac["40621D"]
+        self.assertEqual(a["alt_baro"], 38000)
+        self.assertAlmostEqual(a["lat"], 52.26578, places=4)
+        self.assertAlmostEqual(a["lon"], 3.93891, places=4)
+        v = d.ac["485020"]
+        self.assertAlmostEqual(v["gs"], 159.2, delta=0.05)
+        self.assertAlmostEqual(v["track"], 182.9, delta=0.05)
+        self.assertEqual(v["baro_rate"], -832)
+
+    def test_position_follows_from_single_messages_after_the_first_fix(self):
+        from ufodap import modes
+        d = modes.ModeSDecoder()
+        d._update(self.EVEN, 100.0)
+        self.assertNotIn("lat", d.ac["40621D"])                       # one message alone cannot place it
+        d._update(self.ODD, 101.0)
+        d._update(self.EVEN, 102.0)                                   # placed relative to the last fix
+        self.assertAlmostEqual(d.ac["40621D"]["lat"], 52.2572, places=3)
+        self.assertAlmostEqual(d.ac["40621D"]["lon"], 3.9194, places=3)
+
+    def test_decodes_from_radio_samples(self):
+        from ufodap import modes
+        d = modes.ModeSDecoder()
+        raw = modulate([self.CALL, self.EVEN, self.ODD, self.VEL, self.EVEN, self.CALL])
+        got = []
+        for k in range(0, len(raw), 50000):                           # blocks cut messages; none may be lost
+            got += d.feed(raw[k:k + 50000], now=500.0)
+        self.assertEqual(sorted(got), sorted([self.CALL, self.EVEN, self.ODD, self.VEL, self.EVEN, self.CALL]))
+        rep = d.reports(now=501.0)
+        self.assertEqual([a["hex"] for a in rep], ["40621D"])         # the only one with a position
+        self.assertEqual(rep[0]["alt_baro"], 38000)
+
+    def test_repairs_one_flipped_bit_only_for_known_aircraft(self):
+        from ufodap import modes
+        hit = bytearray(self.EVEN)
+        hit[9] ^= 0x04
+        d = modes.ModeSDecoder()
+        self.assertEqual(d.feed(modulate([bytes(hit)]), now=1.0), [])           # never heard before: not trusted
+        self.assertEqual(d.feed(modulate([self.ODD, bytes(hit)]), now=2.0), [self.ODD, self.EVEN])
+        self.assertEqual(d.fixed, 1)
+
+    def test_noise_alone_produces_no_aircraft(self):
+        from ufodap import modes
+        d = modes.ModeSDecoder()
+        rng = np.random.default_rng(9)
+        for _ in range(8):                                             # half a second of pure noise
+            d.feed(np.clip(rng.normal(127.5, 12, 262144), 0, 255).astype(np.uint8).tobytes(), now=1.0)
+        self.assertEqual(d.msgs, 0)
+        self.assertEqual(d.reports(now=1.0), [])
+
+
 class DirectSweep(unittest.TestCase):
     """The RF sweep through the driver library, with a stand-in dongle that hears one carrier at 433.9 MHz."""
 

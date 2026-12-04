@@ -141,6 +141,29 @@ class ADSBReceiver(threading.Thread):
         self._online_fail = 0
 
     # ------------------------------------------------------------ local receiver
+    def _open_local(self):
+        """Pick how to hear aircraft on the dongle.
+
+        1. A decoder already serving port 30003 (the operator runs their own): use it.
+        2. The built-in decoder, when the RTL-SDR driver library is present (adsb.decoder "auto" or "builtin").
+        3. dump1090 / readsb from the tools folder (adsb.decoder "dump1090", or no driver library).
+        """
+        host, port = self.c.get("sbs_host", "127.0.0.1"), int(self.c.get("sbs_port", 30003))
+        want = str(self.c.get("decoder", "auto")).lower()
+        external = False
+        try:
+            socket.create_connection((host, port), timeout=0.5).close()
+            external = True
+        except OSError:
+            pass
+        if not external and want in ("auto", "builtin") and sdr.load_library() is not None:
+            from .modes import NativeADSB
+            feed = NativeADSB(int(self.c.get("device_index", 1)), self.c.get("gain"))
+            feed.native = True
+            return feed
+        self._start_decoder()
+        return SBSFeed(host, port)
+
     def _start_decoder(self):
         """Start dump1090/readsb on the ADS-B dongle unless something already serves port 30003."""
         host, port = self.c.get("sbs_host", "127.0.0.1"), int(self.c.get("sbs_port", 30003))
@@ -176,9 +199,14 @@ class ADSBReceiver(threading.Thread):
     def _local(self):
         """(reports, ok, note) from the dongle."""
         if self.sbs is None:
-            self._start_decoder()
-            self.sbs = SBSFeed(self.c.get("sbs_host", "127.0.0.1"), int(self.c.get("sbs_port", 30003)))
+            self.sbs = self._open_local()
             self.sbs.start()
+        if getattr(self.sbs, "native", False):
+            idx = int(self.c.get("device_index", 1))
+            self.decoder = f"built-in decoder on dongle {idx}" if self.sbs.connected else self.sbs.error
+            if self.sbs.connected:
+                return self.sbs.reports(), True, f"dongle {idx}, {self.sbs.rate:.0f} msg/s"
+            return [], False, self.sbs.error or "starting the dongle"
         if self.proc and self.proc.poll() is not None:
             note = f"decoder exited (code {self.proc.returncode}) - is dongle {self.c.get('device_index', 1)} plugged in and free?"
             self.proc = None
