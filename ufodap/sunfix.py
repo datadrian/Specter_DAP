@@ -25,34 +25,45 @@ def sun_position(t, lat, lon):
     return az, el + astro.refraction_deg(el)
 
 
-def find_sun(gray, min_peak=225.0, max_frac=0.2):
-    """The Sun in a grey picture: {x, y, r, partial} or None.
+MAX_LEVEL_ERR = 8.0   # deg: a bright patch further than this above or below the Sun's height is not the Sun
 
-    The Sun is the largest fully saturated round patch. Glare, lens flare and smear hang off its edge, so
-    the centre is taken from the inner part of the patch only (the pixels well inside it). Returns None
-    for a picture with no saturated patch (Sun not in view, or behind cloud) and for one that is blown out.
+
+def find_sun(gray, min_peak=225.0, max_frac=0.35, min_halo=40.0):
+    """The Sun in a grey picture: {x, y, r, halo, partial} or None.
+
+    A real camera shows the Sun as a large saturated mess: the disc, diffraction spikes, a ring, and lens
+    ghosts that are saturated too and often merge with the disc. What does sit evenly round the Sun is its
+    glare, so the Sun is taken as the brightest point of the picture blurred over ~2% of its width. A glint
+    or a hot pixel is too small to raise that blurred picture much (min_halo over the median sky).
+    Returns None for a picture with no saturated patch (Sun not in view, or behind cloud), for one that is
+    blown out, and for a glint.
     """
     g = np.asarray(gray, np.float32)
     h, w = g.shape
     peak = float(g.max())
     if peak < min_peak:
         return None
-    mask = (g >= peak - 12.0).astype(np.uint8)
-    if mask.mean() > max_frac:
+    sat = (g >= peak - 12.0).astype(np.uint8)
+    if sat.mean() > max_frac:
         return None                                   # whole picture blown out: no telling where the Sun is
-    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
-    y, x = np.unravel_index(int(np.argmax(dist)), dist.shape)
-    r = float(dist[y, x])
-    if r < 2.0:
-        return None                                   # a glint or a hot pixel, not a disc
-    n, lab = cv2.connectedComponents(mask, connectivity=8)
-    blob = lab == lab[y, x]
-    core = blob & (dist >= 0.5 * r)
-    ys, xs = np.nonzero(core)
-    cx, cy = float(xs.mean()), float(ys.mean())
-    bys, bxs = np.nonzero(blob)
-    partial = bool(bxs.min() <= 1 or bys.min() <= 1 or bxs.max() >= w - 2 or bys.max() >= h - 2)
-    return {"x": cx, "y": cy, "r": r, "partial": partial, "area": int(blob.sum())}
+    sig = max(4.0, w / 50.0)
+    s = cv2.GaussianBlur(g, (0, 0), sig)
+    y, x = np.unravel_index(int(np.argmax(s)), s.shape)
+    halo = float(s[y, x]) - float(np.median(g))
+    if halo < min_halo:
+        return None
+    # sub-pixel: fit a parabola through the blurred peak on each axis
+    def vertex(a, b, c):
+        den = a - 2 * b + c
+        return 0.5 * (a - c) / den if den < 0 else 0.0
+    fx = x + (vertex(s[y, x - 1], s[y, x], s[y, x + 1]) if 0 < x < w - 1 else 0.0)
+    fy = y + (vertex(s[y - 1, x], s[y, x], s[y + 1, x]) if 0 < y < h - 1 else 0.0)
+    near = sat[max(0, y - int(2 * sig)):y + int(2 * sig) + 1, max(0, x - int(2 * sig)):x + int(2 * sig) + 1]
+    if not near.any():
+        return None                                   # bright haze, but nothing saturated: not the Sun itself
+    r = float(cv2.distanceTransform(near, cv2.DIST_L2, 5).max())
+    partial = bool(fx < 1.5 * sig or fy < 1.5 * sig or fx > w - 1.5 * sig or fy > h - 1.5 * sig)
+    return {"x": float(fx), "y": float(fy), "r": r, "halo": round(halo, 1), "partial": partial}
 
 
 def correction(meas_az, meas_el, true_az, true_el):

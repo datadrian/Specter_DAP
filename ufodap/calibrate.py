@@ -202,13 +202,45 @@ class Calibrator(threading.Thread):
         self.note("daytime: aligning from the Sun" if use_sun else "night: aligning from the stars")
         (self.step_sun if use_sun else self.step_stars)()
 
-    def _look_for_sun(self, sunfix, hfov):
-        """Point at the spot, wait for the picture, and look for the Sun. Returns (hit, t, az, el, w, h)."""
+    def _save_look(self, img, s, tag, why=""):
+        """Keep each picture looked at (with the spot found marked), so a failed run can be checked later."""
+        try:
+            import os
+            from . import config as cfgmod
+            folder = os.path.join(cfgmod.data_dir(self.m.cfg), "calibration", f"sun-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(self.t0))}")
+            os.makedirs(folder, exist_ok=True)
+            v = cv2.cvtColor(np.clip(img, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+            if s:
+                col = (0, 200, 0) if not why else (0, 0, 255)
+                cv2.circle(v, (int(s["x"]), int(s["y"])), max(8, int(s["r"])), col, 2)
+                cv2.drawMarker(v, (int(s["x"]), int(s["y"])), col, cv2.MARKER_CROSS, 30, 2)
+            cv2.putText(v, f"{tag} {why}", (10, v.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+            cv2.imwrite(os.path.join(folder, f"{len(os.listdir(folder)):02d}-{tag}.jpg"), v)
+        except Exception as e:                              # never let a diagnostic picture stop the run
+            log.debug("could not save calibration picture: %s", e)
+
+    def _look_for_sun(self, sunfix, hfov, lat, lon, tag):
+        """Wait for the picture and look for the Sun in it.
+
+        Returns (hit, t, az, el, w, h): hit is None when there is no Sun, or when the bright patch found is
+        too far above or below the Sun's real height to be it (a sunlit roof, a reflection, a lens ghost).
+        The head's tilt readout is trustworthy to a few degrees; its pan readout may be off by anything.
+        """
         self.settle(quiet=0.5)
         img = self.frame_full(n=2)
         t, paz, pel, _ = self.true_pose()
+        t = time.time()
         h, w = img.shape
-        return sunfix.find_sun(img), time.time(), paz, pel, w, h
+        s = sunfix.find_sun(img)
+        why = ""
+        if s:
+            _, m_el = geo.pixel_to_azel(s["x"], s["y"], w, h, paz, pel, hfov)
+            _, t_el = sunfix.sun_position(t, lat, lon)
+            if abs(m_el - t_el) > sunfix.MAX_LEVEL_ERR:
+                why = f"not the Sun: at EL {m_el:.1f}, the Sun is at {t_el:.1f}"
+                self.note(f"bright patch at head AZ {paz:.0f} is {why[13:]} - ignored", ok=None)
+        self._save_look(img, s, tag, why)
+        return (None if why else s), t, paz, pel, w, h
 
     def step_sun(self):
         """Find the Sun, centre it, and compare the camera's pointing with where the Sun really is."""
@@ -222,21 +254,21 @@ class Calibrator(threading.Thread):
             raise CalError(f"the Sun is nearly overhead ({s_el:.0f} deg up), where north cannot be read from it "
                            f"accurately - try again when it is below {sunfix.MAX_EL:.0f} deg")
         hfov = geo.hfov_from_cfg(self.p, 1.0)
-        vfov = hfov * 9 / 16
         self.note(f"the Sun should be at AZ {s_az:.1f} EL {s_el:.1f}; looking for it at wide angle "
                   f"(the camera only looks at it for a few seconds)")
-        # Start where the Sun should be; if north is badly off, walk round the horizon at its height.
+        # First where the camera already points (you may have aimed it at the Sun), then where the Sun should
+        # be, then round the horizon at the Sun's height in case north is badly off.
         step = 0.75 * hfov / max(0.3, math.cos(math.radians(s_el)))
         n = int(math.ceil(360.0 / step))
         offs = [0.0] + [s * k * 360.0 / n for k in range(1, n // 2 + 1) for s in (1, -1)][:n - 1]
-        heights = [s_el] + [e for e in (s_el + 0.8 * vfov, s_el - 0.8 * vfov) if sunfix.MIN_EL - 2 < e < 88]
-        shots = [(s_az + o, e) for e in heights for o in offs]
+        shots = [(None, None)] + [(s_az + o, s_el) for o in offs]
         hit = None
         try:
             for i, (az, el) in enumerate(shots):
                 self._check()
-                self.goto(az, el, 1.0)
-                look = self._look_for_sun(sunfix, hfov)
+                if az is not None:
+                    self.goto(az, el, 1.0)
+                look = self._look_for_sun(sunfix, hfov, lat, lon, "here" if az is None else f"search{i}")
                 if look[0]:
                     hit = look
                     break
@@ -244,25 +276,32 @@ class Calibrator(threading.Thread):
                     self.note(f"{i} places looked at, no Sun yet")
             if not hit:
                 raise CalError("could not find the Sun - is it behind cloud, a building or trees? "
-                               "(also check the site position and the PC clock)")
-            if i:
+                               "(also check the site position and the PC clock; the pictures looked at are "
+                               "saved under calibration in the data folder)")
+            if i == 0:
+                self.note("the Sun is in the picture where the camera already points")
+            elif i > 1:
                 self.note(f"found the Sun {geo.wrap180(shots[i][0] - s_az):+.0f} deg from where the camera "
                           f"expected it - north is well off")
             # Centre it: lens errors are smallest in the middle of the picture.
-            for _ in range(5):
+            for k in range(6):
                 s, _, paz, pel, w, h = hit
-                if abs(s["x"] - w / 2) < 3 and abs(s["y"] - h / 2) < 3 and not s["partial"]:
+                if abs(s["x"] - w / 2) < 0.006 * w and abs(s["y"] - h / 2) < 0.006 * w and not s["partial"]:
                     break
                 az, el = geo.pixel_to_azel(s["x"], s["y"], w, h, paz, pel, hfov)
                 self.goto(az, el, 1.0)
-                look = self._look_for_sun(sunfix, hfov)
+                look = self._look_for_sun(sunfix, hfov, lat, lon, f"centre{k}")
                 if not look[0]:
                     raise CalError("lost the Sun while centring it (cloud?) - try again")
                 hit = look
+            s, _, _, _, w, h = hit
+            if abs(s["x"] - w / 2) > 0.05 * w or abs(s["y"] - h / 2) > 0.05 * w:
+                raise CalError("the Sun would not come to the middle of the picture - the pan or tilt direction "
+                               "may be reversed; run CALIBRATE first")
             # Measure a few times and keep the middle answer.
             rows = []
-            for _ in range(3):
-                s, t, paz, pel, w, h = self._look_for_sun(sunfix, hfov)
+            for k in range(3):
+                s, t, paz, pel, w, h = self._look_for_sun(sunfix, hfov, lat, lon, f"measure{k}")
                 if not s or s["partial"]:
                     continue
                 m_az, m_el = geo.pixel_to_azel(s["x"], s["y"], w, h, paz, pel, hfov)

@@ -306,9 +306,21 @@ class SunAlignment(unittest.TestCase):
         img[int(y0) - 1:int(y0) + 2, int(x0):int(x0) + 70] = 255          # flare streak off one side
         s = sunfix.find_sun(np.clip(img, 0, 255))
         self.assertIsNotNone(s)
-        self.assertAlmostEqual(s["x"], x0, delta=0.6)
-        self.assertAlmostEqual(s["y"], y0, delta=0.6)
+        self.assertAlmostEqual(s["x"], x0, delta=1.5)
+        self.assertAlmostEqual(s["y"], y0, delta=1.5)
         self.assertFalse(s["partial"])
+
+    def test_finds_the_sun_in_a_real_dahua_picture(self):
+        """The 5A825 at wide angle, 4 Dec 2026: the disc, six spikes, a ring, and a saturated lens ghost
+        merged into the disc from above. The Sun's core (where the spikes cross) is at about (659, 380)."""
+        from ufodap import sunfix
+        g = cv2.imread(os.path.join(os.path.dirname(__file__), "data", "sun_dahua_wide.jpg"), cv2.IMREAD_GRAYSCALE)
+        g = g.astype(np.float32)
+        g[:32] = g[32]; g[-32:] = g[-33]                   # the UFO DAP overlay bars
+        s = sunfix.find_sun(g)
+        self.assertIsNotNone(s)
+        self.assertAlmostEqual(s["x"], 659, delta=6)
+        self.assertAlmostEqual(s["y"], 380, delta=6)
 
     def test_no_sun_or_a_blown_out_picture_is_refused(self):
         from ufodap import sunfix
@@ -316,14 +328,17 @@ class SunAlignment(unittest.TestCase):
         self.assertIsNone(sunfix.find_sun(np.full((360, 640), 255.0)))                 # all white
         speck = np.full((360, 640), 120.0); speck[100, 200] = 255
         self.assertIsNone(sunfix.find_sun(speck))                                      # a glint
-        edge = np.full((360, 640), 120.0); edge[150:170, 0:8] = 255
-        self.assertTrue(sunfix.find_sun(edge)["partial"])
+        yy, xx = np.mgrid[0:360, 0:640]
+        edge = 120.0 + 120 * np.exp(-((xx + 5.0) ** 2 + (yy - 160.0) ** 2) / (2 * 30.0 ** 2))
+        edge[(xx + 5.0) ** 2 + (yy - 160.0) ** 2 < 15 ** 2] = 255                      # Sun half off the edge
+        self.assertTrue(sunfix.find_sun(np.clip(edge, 0, 255))["partial"])
 
     def test_finds_north_from_the_sun_in_the_simulator(self):
         """A head whose north is 47 deg out and tilt 0.8 deg out, looking at the simulated Sun."""
         from unittest import mock
         from ufodap import sunfix
-        cfg = config.deep_merge(config.DEFAULT, {"sim": {"aircraft": 0, "mode": "day"}})
+        cfg = config.deep_merge(config.DEFAULT, {"sim": {"aircraft": 0, "mode": "day"},
+                                                 "system": {"data_dir": tempfile.mkdtemp()}})
         world = SimWorld(cfg, {"A": np.zeros(3)})
         world.objects = []
         src = SimCameraSource(world, np.zeros(3), SimPTZ(cfg["cameras"][0]), 1280, 720, 15, "t")
@@ -346,7 +361,12 @@ class SunAlignment(unittest.TestCase):
             @property
             def last_gray(self):
                 pose = {"az": (head.az + ERR_AZ) % 360, "el": head.el + ERR_EL, "hfov": hfov, "zoom": 1, "moving": False}
-                return cv2.cvtColor(src.render(time.time(), pose), cv2.COLOR_BGR2GRAY)
+                g = cv2.cvtColor(src.render(time.time(), pose), cv2.COLOR_BGR2GRAY)
+                # a sunlit white roof 10 deg below the Sun's height and 60 deg to its right: must be ignored
+                p = geo.dir_to_pixel(geo.dir_from_azel(200.0, 25.0), 1280, 720, pose["az"], pose["el"], hfov)
+                if p is not None and 0 < p[0] < 1280 and 0 < p[1] < 720:
+                    cv2.circle(g, (int(p[0]), int(p[1])), 45, 255, -1)
+                return g
 
         head = Head()
         cal = Calibrator.__new__(Calibrator)
@@ -361,6 +381,7 @@ class SunAlignment(unittest.TestCase):
         self.assertAlmostEqual(r["d_az"], ERR_AZ, delta=0.08)
         self.assertAlmostEqual(r["d_el"], ERR_EL, delta=0.08)
         self.assertEqual((head.az, head.el), (300.0, 20.0))          # looked away from the Sun afterwards
+        self.assertTrue(any("ignored" in p["msg"] for p in cal.progress), cal.progress)   # the roof was seen
 
 
 class SensorUnit(unittest.TestCase):
