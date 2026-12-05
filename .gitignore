@@ -10,3 +10,4 @@ data/
 config/camera_backup_*.json
 # Third-party SDR programs (rtl-sdr tools, dump1090) are installed locally, not committed
 tools/
+config/system.json.*
