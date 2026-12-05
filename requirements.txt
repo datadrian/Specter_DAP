@@ -1,10 +1,11 @@
 numpy>=1.26
 opencv-python>=4.8
-# optional:
-#   sgp4       - names satellites (pip install sgp4)
-#   pyserial   - serial sensor package
-# not Python: rtlsdr.dll + libusb-1.0.dll in tools/ (see docs/FIELD_SETUP.md)
-# optional: the camera's Raspberry Pi sensor unit (GPS, magnetometer, motion, SDR) - see ufodap/msdau.py
+# names satellites (ISS, Starlink...) on the sky map, the video SKY overlay and in rule-outs
+sgp4
+# serial sensor package
+pyserial
+# the camera's Raspberry Pi sensor unit (GPS, magnetometer, motion, SDR) - see ufodap/msdau.py
 pyzmq
 msgpack
 msgpack-numpy
+# not Python: rtlsdr.dll + libusb-1.0.dll in tools/ (see docs/FIELD_SETUP.md); ffmpeg for recordings

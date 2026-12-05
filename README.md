@@ -5,25 +5,55 @@ cameras, detects and follows objects in the sky, rules out known objects, triang
 between two sites, monitors RF and environmental sensors, and records everything an event
 produces in one folder. It replaces the separate OTDAU and Mission Control tools.
 
-## Run
+## Install (Windows, about 5 minutes)
 
-Double-click **`UFO DAP.bat`**, or:
+**1. Install Python** (skip this step if you already have Python 3.11 or newer)
+Download it from [python.org/downloads](https://www.python.org/downloads/). On the installer's first
+page, tick **"Add python.exe to PATH"**, then click *Install Now*.
+
+**2. Get UFO DAP**
+On this GitHub page, click the green **Code** button, then **Download ZIP**. Unzip it to `C:\ufodap`.
+The repository is private, so sign in to GitHub with an account that has access first.
+With git installed, you can clone it instead:
 
 ```powershell
-python -m ufodap
+git clone https://github.com/datadrian/Specter_DAP.git C:\ufodap
 ```
 
-It opens in its own app window. Closing that window stops the program. Requirements are
-Python 3.11+ with `numpy` and `opencv-python`; recording uses ffmpeg, found on PATH or in the
-OTDAU install. With no cameras attached it runs on the built-in sky simulator, and every
-simulated frame and recording is labelled as simulated.
+**3. Run the installer**
+Double-click **`Install UFO DAP.bat`** in the folder. It:
+- checks Python;
+- installs the Python packages;
+- offers to install ffmpeg, which records event videos;
+- offers to put a **UFO DAP** shortcut on the desktop.
+
+You can run it again at any time, for example after an update.
+
+**4. Start it**
+Double-click the desktop shortcut or **`UFO DAP.bat`**. It opens in its own window. To stop it, close
+that window.
+
+On the first start there is no camera yet, so it runs on the built-in **simulated sky**. Every simulated
+frame and recording is labelled SIM. To connect real cameras, open **SETUP → RUN SETUP WIZARD**. The full
+hardware guide is [`docs/FIELD_SETUP.md`](docs/FIELD_SETUP.md).
+
+| Problem | Fix |
+|---|---|
+| The installer says Python was not found | Reinstall Python with *Add python.exe to PATH* ticked, then run the installer again |
+| Nothing happens when you start UFO DAP | Run `python -m ufodap` in a PowerShell window in the folder to see the error |
+| It is still running after you closed the window | `Get-Process pythonw*, ffmpeg -ErrorAction SilentlyContinue \| Stop-Process -Force` |
+| Events have no video | ffmpeg is missing: `winget install Gyan.FFmpeg`, then restart UFO DAP |
+
+**Updating:** download the ZIP again and unzip it over the old folder. If you cloned it, run `git pull`.
+Your settings in `config\system.json` and your recordings in `data\` are not part of the download, so
+an update never overwrites them.
 
 ## Workspaces (keys 1–4)
 
 | | |
 |---|---|
-| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. |
-| **SENSORS** | RF spectrum with waterfall, sky dome (sun, moon, named stars and planets, satellites, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
+| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera, autofocus and manual focus), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. Per camera: **NIGHT** (black sky, distinct stars; display only), **FULL RES** (the camera's own resolution, up to 4K), **SKY** (labels planets, bright stars, the Moon and satellites on the video) and fullscreen. |
+| **SENSORS** | RF spectrum with a waterfall kept by the engine (it fills in even with no page open, and survives restarts), sky dome (sun, moon, named stars and planets, satellites, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
 | **EVENTS** | Recorded events: playback of the annotated, path and raw videos, targets, triangulation, files. Data-submission packager. |
 | **SETUP** | Cameras and sites, live tuning of detection, tracking, follow, recording and sensor triggers, and the simulation director. |
 
@@ -34,8 +64,11 @@ Shortcuts: `R` toggles manual recording, `M` adds a note to the log.
 * **Detection**: differences against a learned background while the head is still, with a
   local-contrast detector to hold a lock while it moves. Thresholds follow the measured
   noise, so the same settings work by day and by night.
-* **Qualification**: a track must persist and actually travel before it can lock, which
-  rejects stars, twinkle and flicker.
+* **Qualification**: a track must persist and travel along a steady path before it can lock.
+  This rejects stars, twinkle, flicker and grain.
+* **Holding the lock**: while following, the lock only accepts detections about as strong as the
+  target has been, and ignores anything that stays fixed on the sky (stars sweeping past). When the
+  target fades, the lock coasts briefly and is then lost, so it doesn't wander off on noise.
 * **Follow**: tracking is done in az/el (world angles), not pixels. The PTZ is driven by
   angular error plus the target's own angular rate (feed-forward), so the camera's own motion
   doesn't confuse the tracker.

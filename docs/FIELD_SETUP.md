@@ -9,7 +9,7 @@ Work through it top to bottom the first time.
 
 | What | Why | How |
 |---|---|---|
-| **sgp4** (Python package) | Names satellites (ISS, Starlink…) | `pip install sgp4` |
+| **Python packages** | numpy, OpenCV, sgp4 (satellite names), the sensor unit's libraries | `Install UFO DAP.bat` does all of them (see the README) |
 | **Zadig** | Gives Windows the driver RTL-SDR dongles need | zadig.akeo.ie — see step 2. Skip it if the dongles already work in another SDR program on this PC |
 | **RTL-SDR driver library** | `rtlsdr.dll` and `libusb-1.0.dll`: dongle detection and the RF sweep use them directly | From any rtl-sdr Windows release, or copy them from another SDR program. Put both in `C:\ufodap\tools\` (a sub-folder is fine). `rtl_test.exe` / `rtl_power.exe` are not needed |
 | **dump1090** (optional) | Not needed: UFO DAP decodes aircraft from the dongle itself. Only if you prefer it | Put `dump1090.exe` in `C:\ufodap\tools\` and set `adsb.decoder` to `dump1090` in `config\system.json` |
@@ -48,8 +48,10 @@ Do steps 1–5 in daylight; step 6 needs the night sky.
 1. **Camera web page first** (browser → the camera's IP):
    - give it a fixed IP address;
    - enable **ONVIF** and create an ONVIF user (recent Dahua firmware keeps ONVIF users separate);
-   - main stream: **H.264** (not H.265, no "smart codec"), 1080p, 25 or 30 fps, constant bit rate,
+   - main stream: **H.264** (not H.265, no "smart codec"), 25 or 30 fps, constant bit rate,
      I-frame interval = the frame rate (one per second). This keeps the video delay short and steady.
+     On a wired network, use the camera's highest resolution and bit rate (the 5A825 does 4K at
+     16,384 kbps). Over a wireless bridge, use 1080p at about 8 Mbit/s.
 2. **Wizard → Mode:** Single camera. **Cameras:** SCAN NETWORK or type the IP, user and password, then TEST.
    The password is stored only in `config\system.json` on this PC (never in recordings or in git).
 3. **Locations:** paste the camera's GPS position from a phone (decimal or degrees-minutes-seconds both work).
@@ -164,7 +166,7 @@ on the first real session.
 The box mounted with the camera holds a GPS receiver, a magnetometer and motion sensors, and usually its own
 RTL-SDR. UFO DAP reads it directly over the camera network (port 1500, no login).
 
-- Needs three Python packages on the PC: `pip install pyzmq msgpack msgpack-numpy`.
+- Needs three Python packages on the PC (`pyzmq msgpack msgpack-numpy`). The installer adds them.
 - Setup → Sensors: press **FIND** next to *Camera sensor unit* (or type its address), then choose
   **SENSOR UNIT** for the sensor package and/or the RF spectrum.
 - Setup → Location: **USE SENSOR UNIT GPS** fills in the site position once the unit has a fix. It needs a clear
