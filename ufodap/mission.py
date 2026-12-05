@@ -325,7 +325,13 @@ class Mission:
         self.say(dau.name, f"TARGET ACQUIRED TGT-{lk.id:03d} ({lk.source}) at AZ {lk.az:.2f}")
 
     def on_lock_end(self, dau, lk, why):
-        self.say(dau.name, f"TGT-{lk.id:03d} {why} after {lk.duration:.1f}s - {lk.classification}")
+        rej = getattr(lk, "rejected", None)
+        self.say(dau.name, f"TGT-{lk.id:03d} {why} after {lk.duration:.1f}s - {lk.classification}",
+                 "warn" if rej else "info")
+        if rej and self.recorder:
+            e = self.event_targets.setdefault(f"{dau.id}:{lk.id}", {
+                "camera": dau.id, "target_id": lk.id, "source": lk.source, "classification": lk.classification})
+            e["rejected"] = rej
 
     def on_frame(self, dau, ts, jpeg, raw, row, lk):
         rec = self.recorder
@@ -541,9 +547,11 @@ class Mission:
         reasons = []
         if any(d.pose.get("moving") or d.pose.get("cmd_active") for d in self.daus if not d.simulated):
             self.sensors.hold(t + 3.0)
+        hold = self.cfg["track"].get("trigger_hold_s", 1.5)
         for d in self.daus:
             lk = d.lock
-            if lk and lk.hits > 5:
+            # Only a lock that has held up for a moment starts a recording; the pre-roll still has its start.
+            if lk and lk.hits > 5 and (lk.source == "manual" or lk.duration >= hold):
                 reasons.append(f"{d.name} track TGT-{lk.id:03d}")
         rf = self.rf.active_trigger
         if rf and self.cfg["rf"]["trigger_records"]:
@@ -619,8 +627,11 @@ class Mission:
             tags.append("TRI")
         if any((x.get("classification") or "").startswith("AIRCRAFT") for x in targets):
             tags.append("ADSB")
-        if any(x.get("classification") == "UNIDENTIFIED" for x in targets):
+        real = [x for x in targets if not x.get("rejected")]
+        if any(x.get("classification") == "UNIDENTIFIED" for x in real):
             tags.append("UNID")
+        if targets and not real and not self.event_triggers and "operator" not in rec.reason:
+            tags.append("REJECTED")   # every lock in it failed the sanity checks (horizon, speed, path, camera travel)
         if rec.simulated:
             tags.append("SIM")
         site = self.cfg["sites"]["A"]
@@ -657,6 +668,8 @@ class Mission:
         with self.lock:
             self.events = [e for e in self.events if e["id"] != eid] + [entry]
         self.say("MC", f"{eid} saved: {len(summary.get('files', []))} files")
+        if "REJECTED" in summary.get("tags", []):
+            return    # no push alert for a lock the sanity checks threw out
         self.notifier.send("event", f"Event recorded: {' '.join(summary.get('tags', [])) or 'no tags'}",
                            f"{eid}, {summary['duration_s']:.0f} s. {summary.get('reason', '')}")
 

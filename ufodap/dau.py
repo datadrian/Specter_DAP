@@ -246,6 +246,17 @@ class DAU(threading.Thread):
         if ts - self.last_identify > 0.25:
             self.last_identify = ts
             self.mission.identify(self, lk, ts)
+        why = self._implausible(lk, ts, pose)
+        if why:
+            lk.rejected = why
+            self.mission.on_lock_end(self, lk, f"rejected: {why}")
+            self._drop_lock(ts)
+            # Straight back home: the camera may be pointing at the ground. No new lock until it is there.
+            if self.follow and not self.manual and not self.calibrating:
+                self.ptz.go_home()
+                self.went_home = True
+            self.no_autolock_until = ts + 5.0
+            return
         rel_s = self.fc.get("release_identified_s", 0)
         lost = lk.misses > self.tc["lock_max_misses"] or not (-80 < lk.x < W + 80 and -80 < lk.y < H + 80)
         if rel_s and lk.identified_since and ts - lk.identified_since > rel_s:
@@ -262,6 +273,45 @@ class DAU(threading.Thread):
                           round((lk.el - pose["el"]) / hfov, 4))
         if self.follow and not self.calibrating and lk.misses < 15 and len(lk.azel) >= 2:
             self._follow(lk, pose)
+
+    def _implausible(self, lk, ts, pose):
+        """Why a held lock cannot be a real object in the sky, or None. Real aircraft, satellites, meteors
+        and anything else worth recording stay above the horizon, move at a sane angular rate along a path,
+        and don't drag the camera round in circles. A lock on grain, or one riding the camera's own motion,
+        breaks these within a second or two."""
+        tc = self.tc
+        if lk.misses == 0 and lk.hits > 3 and lk.el < tc.get("min_target_el", 0.0):
+            return f"below the horizon (EL {lk.el:.1f})"
+        tot = lk.rate[2]
+        if tot > tc.get("max_target_rate_dps", 10.0) and lk.hits > 5:
+            lk.fast_since = getattr(lk, "fast_since", None) or ts
+            if ts - lk.fast_since > 0.5:
+                return f"moving implausibly fast ({tot:.0f} deg/s)"
+        else:
+            lk.fast_since = None
+        # Path: distance travelled against ground covered, over the last 6 s, sampled every ~0.2 s.
+        if ts - getattr(lk, "path_checked", 0.0) > 0.5:
+            lk.path_checked = ts
+            pts, last_t = [], -1.0
+            for t_, a_, e_ in lk.azel:
+                if ts - t_ <= 6.0 and t_ - last_t >= 0.2:
+                    pts.append((a_, e_))
+                    last_t = t_
+            if len(pts) >= 10:
+                travel = sum(geo.ang_sep(a1, e1, a2, e2) for (a1, e1), (a2, e2) in zip(pts, pts[1:]))
+                net = geo.ang_sep(*pts[0], *pts[-1])
+                if travel > max(30.0, pose["hfov"]) and travel > tc.get("max_path_ratio", 3.0) * net:
+                    return f"erratic path ({travel:.0f} deg travelled, {net:.0f} deg covered)"
+        # Camera travel caused by this lock.
+        prev = getattr(lk, "last_pose", None)
+        if prev:
+            lk.head_travel = getattr(lk, "head_travel", 0.0) + \
+                abs(geo.wrap180(pose["az"] - prev[0])) * math.cos(math.radians(min(80.0, abs(pose["el"])))) + \
+                abs(pose["el"] - prev[1])
+        lk.last_pose = (pose["az"], pose["el"])
+        if getattr(lk, "head_travel", 0.0) > tc.get("max_head_travel_deg", 300.0):
+            return f"dragged the camera {lk.head_travel:.0f} deg"
+        return None
 
     def _drop_fixed_sky(self, lk, dets, ts, pose):
         """Remove detections that sit still on the sky (stars, planets) while the locked target moves.
@@ -343,8 +393,22 @@ class DAU(threading.Thread):
         if abs(err_az) * math.cos(math.radians(lk.el)) < db and abs(err_el) < db and tot < db:
             err_az = err_el = 0.0
         kff = fc["kff"] if lk.hits > 8 else 0.3
-        rate_az = fc["kp"] * err_az + kff * raz
-        rate_el = fc["kp"] * err_el + kff * rel
+        # Stability: the head answers a command only after the video delay plus its own lag. Gain x that delay
+        # must stay well below ~1.5 or each correction overshoots further than the last.
+        tau = self.video_latency + max(float(self.cam["ptz"].get("lag_s", 0.0)), float(fc.get("min_head_lag_s", 0.35)))
+        kp = min(fc["kp"], fc.get("max_loop_gain", 0.6) / max(0.05, tau))
+        if lk.misses >= 3:
+            kp = 0.0          # coasting: carry on at the target's rate, don't chase a guessed position
+        rate_az = kp * err_az + kff * raz
+        rate_el = kp * err_el + kff * rel
+        # Never slew much faster than the target itself moves: a small, slow object 20 deg away is not worth
+        # whipping the camera across the sky for, and a runaway can't build up.
+        cap = fc.get("max_slew_factor", 1.5) * min(tot, self.tc.get("max_target_rate_dps", 10.0)) + 0.25 * pose["hfov"]
+        sp = math.hypot(rate_az * math.cos(math.radians(pose["el"])), rate_el)
+        if sp > cap > 0:
+            rate_az, rate_el = rate_az * cap / sp, rate_el * cap / sp
+        if pose["el"] <= fc.get("min_el", -2.0) and rate_el < 0:
+            rate_el = 0.0     # never into the ground
         zoom_rate = 0.0
         if self.auto_zoom and lk.misses == 0 and lk.hits > 25:
             frac = max(lk.w, lk.h) / self.W

@@ -738,6 +738,103 @@ class LockHolding(unittest.TestCase):
         self.assertAlmostEqual(lk.az, 180.0 + 0.6 * 59 / 30, delta=0.05)   # still on the target, past the star
 
 
+class FollowSanity(unittest.TestCase):
+    """The follow can't drag the camera round the sky or into the ground."""
+
+    def _loop(self, fc_over, head_lag, vlat=0.3, T=20.0, dt=1 / 30):
+        import copy
+        from collections import deque
+        from ufodap.dau import DAU
+        cfg = config.load(None)
+        fc = copy.deepcopy(cfg["follow"])
+        fc.update(fc_over)
+        fc["auto_zoom"] = False
+        cmds, st = deque(), {"t": 0.0}
+
+        class P:
+            def set_rates(self, a, e, z, hold=0.4):
+                cmds.append((st["t"] + head_lag, a, e))
+
+        class S:
+            pass
+        s = S()
+        s.fc, s.tc, s.cam, s.video_latency, s.auto_zoom, s.W, s.ptz = \
+            fc, cfg["track"], {"ptz": {"lag_s": 0.0}}, vlat, False, 1280, P()
+
+        class L:
+            pass
+        lk = L()
+        lk.hits, lk.misses, lk.w, lk.h, lk.azel = 30, 0, 5, 5, deque(maxlen=200)
+        az, el, ra, re, hist, travel, lowest, worst = 226.0, 32.0, 0.0, 0.0, deque(), 0.0, 90.0, 0.0
+        t = 0.0
+        while t < T:
+            st["t"] = t
+            while cmds and cmds[0][0] <= t:
+                _, ra, re = cmds.popleft()
+            naz, nel = az + ra * dt, max(-30.0, min(90.0, el + re * dt))
+            travel += abs(naz - az) * math.cos(math.radians(el)) + abs(nel - el)
+            az, el = naz, nel
+            hist.append((t, az, el))
+            lowest = min(lowest, el)
+            tv = t - vlat                                     # the frame being processed is this old
+            if tv > 0:
+                lk.az, lk.el = 228.0 + 2.0 * tv, 18.0 + 0.3 * tv
+                lk.azel.append((tv, lk.az, lk.el))
+                lk.rate = geo.angular_rate(lk.azel)
+                then = next(h for h in reversed(hist) if h[0] <= tv)
+                DAU._follow(s, lk, {"az": then[1], "el": then[2], "hfov": 58.0})
+                if t > 8:
+                    worst = max(worst, math.hypot((228 + 2 * t - az) * math.cos(math.radians(el)), 18 + 0.3 * t - el))
+            t += dt
+        return worst, travel, lowest
+
+    def test_a_slow_head_does_not_make_the_follow_run_away(self):
+        # A satellite-like target 14 deg below the centre of the view, a head that answers 0.4-0.6 s late.
+        old = self._loop({"kp": 2.2, "max_loop_gain": 99, "max_slew_factor": 99, "min_el": -99}, 0.6)
+        self.assertGreater(old[1], 500)                     # the old settings: dragged round the sky ...
+        self.assertLess(old[2], -5)                          # ... and into the ground
+        for lag in (0.2, 0.4, 0.6):
+            worst, travel, lowest = self._loop({}, lag)
+            self.assertLess(worst, 1.5)                      # holds the target
+            self.assertLess(travel, 100)
+            self.assertGreater(lowest, 10)
+
+    def test_impossible_locks_are_rejected(self):
+        from collections import deque
+        from ufodap.dau import DAU
+
+        class S:
+            tc = config.load(None)["track"]
+
+        class L:
+            pass
+
+        def lock(points, rate=1.0):
+            lk = L()
+            lk.azel, lk.hits, lk.misses = deque(points), len(points), 0
+            lk.az, lk.el = points[-1][1], points[-1][2]
+            lk.rate = (0, 0, rate)
+            return lk
+        pose = {"az": 200.0, "el": 20.0, "hfov": 58.0}
+        sat = [(i / 10, 200 + 0.2 * i, 20 + 0.02 * i) for i in range(60)]          # 2 deg/s, straight
+        self.assertIsNone(DAU._implausible(S(), lock(sat, 2.0), 5.9, pose))
+        low = [(i / 10, 200 + 0.1 * i, 2 - 0.1 * i) for i in range(30)]
+        self.assertIn("horizon", DAU._implausible(S(), lock(low), 2.9, pose))
+        fast = lock(sat, 25.0)
+        self.assertIsNone(DAU._implausible(S(), fast, 5.0, pose))                  # a moment of it is allowed
+        self.assertIn("fast", DAU._implausible(S(), fast, 5.6, pose))
+        zig = [(i / 10, 200 + (8 if (i // 2) % 2 else -8), 30 + (6 if (i // 3) % 2 else -6)) for i in range(60)]
+        self.assertIn("erratic", DAU._implausible(S(), lock(zig, 5.0), 5.9, pose))
+        drag = lock(sat, 2.0)
+        for k in range(40):                                                        # the head spun round
+            self.assertIsNone(DAU._implausible(S(), drag, 6.0, {"az": k * 4.0, "el": 0.0, "hfov": 58.0}))
+        for k in range(40, 90):
+            why = DAU._implausible(S(), drag, 6.0, {"az": k * 4.0, "el": 0.0, "hfov": 58.0})
+            if why:
+                break
+        self.assertIn("dragged the camera", why)
+
+
 class NightViewSteady(unittest.TestCase):
     def test_smeared_stars_do_not_turn_the_grain_up(self):
         from ufodap.nightview import NightView

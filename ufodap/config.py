@@ -100,6 +100,12 @@ DEFAULT = {
         "max_misses": 8,
         "lock_max_misses": 45,
         "lock_roi_px": 90,
+        # Sanity limits on a held lock. Breaking one drops the lock, stops the camera and marks the event REJECTED.
+        "min_target_el": 0.0,          # below the horizon is not a sky object
+        "max_target_rate_dps": 10.0,   # faster than this for 0.5 s (a close bird, or the lock riding the camera's own motion)
+        "max_path_ratio": 3.0,         # distance travelled vs ground covered over 6 s (erratic, not a real path)
+        "max_head_travel_deg": 300.0,  # the camera dragged most of a full turn by one lock
+        "trigger_hold_s": 1.5,         # a lock must hold this long before it starts a recording (pre-roll keeps the start)
         "sharp_turn_deg": 50.0,
         "sharp_turn_window_s": 0.6,
     },
@@ -107,6 +113,12 @@ DEFAULT = {
         "kp": 2.2,
         "kff": 1.0,
         "deadband_frac": 0.02,
+        # Stability: the gain is capped so gain x (video delay + head lag) stays below max_loop_gain. Above ~1.5 the
+        # camera overshoots, reverses, overshoots further, and drags itself round the sky.
+        "max_loop_gain": 0.6,
+        "min_head_lag_s": 0.35,        # used when calibration has not measured the head's lag
+        "max_slew_factor": 1.5,        # never slew faster than 1.5x the target's own rate + a quarter view per second
+        "min_el": -2.0,                # never drive the head below this elevation
         # Seconds to keep following a target identified as a known aircraft before
         # releasing it and ignoring that aircraft for skip_identified_s (0 = never).
         "release_identified_s": 20,
