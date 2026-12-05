@@ -470,6 +470,33 @@ class FalseAlarms(unittest.TestCase):
         self.assertTrue(movers)
         self.assertEqual(len(confirmed_noise) - len(movers), 0)
 
+    def test_twinkling_stars_are_not_confirmed_but_a_slow_mover_is(self):
+        """Seen on the real camera at night: stars that twinkle in and out of the motion detector, and a
+        small cluster whose 'track' hops between its members, were confirmed and locked onto."""
+        from ufodap.detect import Det
+        from ufodap.track import MultiTracker
+        cfg = config.deep_merge(config.DEFAULT, {"track": {"confirm_hits": 30}})
+        rng = np.random.default_rng(5)
+        mt = MultiTracker(cfg)
+        stars = [(740.0, 540.0), (1020.0, 440.0)]
+        cluster = [(225.0, 434.0), (219.0, 447.0), (231.0, 421.0), (244.0, 404.0), (226.0, 410.0)]
+        bad, slow = set(), set()
+        for i in range(30 * 60):                  # a minute at 30 fps
+            t = i / 30.0
+            dets = []
+            for x, y in stars + cluster:
+                if rng.random() < 0.6:            # twinkles above the threshold in most frames
+                    dets.append(Det(x + 0.0026 * i + rng.normal(0, 0.8), y + rng.normal(0, 0.8),
+                                    int(x), int(y), 4, 4, 9, 1.8, 1 if rng.random() < 0.7 else -1))
+            if rng.random() < 0.9:                # a dim satellite crossing slowly: 3 px/s
+                dets.append(Det(400.0 + 0.1 * i + rng.normal(0, 0.4), 200.0 + 0.03 * i + rng.normal(0, 0.4),
+                                0, 0, 3, 3, 6, 1.4, 1))
+            for tr in mt.update(dets, t):
+                if tr.confirmed:
+                    (slow if abs(tr.x - (400 + 0.1 * i)) < 6 and abs(tr.y - (200 + 0.03 * i)) < 6 else bad).add(tr.id)
+        self.assertEqual(bad, set())
+        self.assertTrue(slow)
+
     def test_a_noisy_magnetometer_does_not_cry_wolf(self):
         from ufodap.sensors import EnvSensors
         cfg = config.deep_merge(config.DEFAULT, {"sensors": {"source": "off"}})

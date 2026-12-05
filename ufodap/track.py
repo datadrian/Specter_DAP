@@ -22,7 +22,7 @@ class Track:
         self.contrast = det.contrast
         self.polarity = det.polarity
         self.path = deque([(det.cx, det.cy)], maxlen=60)
-        self.raw = deque([(t, det.cx, det.cy)], maxlen=30)   # the detections themselves, for the motion test
+        self.raw = deque([(t, det.cx, det.cy)], maxlen=150)  # the detections themselves (~5 s), for the motion test
         self.azel = deque(maxlen=900)  # (t, az, el)
         self.label = ""
 
@@ -48,31 +48,48 @@ class Track:
         self.path.append((self.x, self.y))
         self.raw.append((t, det.cx, det.cy))
 
-    def coherent(self, max_rms_px=1.6, min_straight=0.7):
-        """True when the detections lie along a steady path, as anything real crossing the sky does.
-
-        Camera grain and compression noise can be strung into a 'track' by joining the nearest speck in
-        each frame, but those hops point every which way. Fit position against time with a straight line
-        (constant speed) on each axis and require a small scatter about it, and that the distance actually
-        covered is most of the distance walked."""
-        if len(self.raw) < 6:
-            return False
-        ts = [r[0] for r in self.raw]
+    def motion(self):
+        """Fit of the recent detections to a straight path at constant speed:
+        (distance moved along the fit, rms scatter about it, straightness)."""
+        raw = list(self.raw)
+        if len(raw) < 6:
+            return 0.0, 99.0, 0.0
+        ts = [r[0] for r in raw]
         t0 = sum(ts) / len(ts)
         tt = [t - t0 for t in ts]
         den = sum(x * x for x in tt) or 1e-9
-        res = 0.0
+        res, sl = 0.0, []
         for k in (1, 2):
-            v = [r[k] for r in self.raw]
+            v = [r[k] for r in raw]
             m = sum(v) / len(v)
             slope = sum(a * (b - m) for a, b in zip(tt, v)) / den
+            sl.append(slope)
             res += sum((b - m - slope * a) ** 2 for a, b in zip(tt, v))
-        rms = math.sqrt(res / len(self.raw))
-        walked = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(self.raw, list(self.raw)[1:]))
-        net = math.hypot(self.raw[-1][1] - self.raw[0][1], self.raw[-1][2] - self.raw[0][2])
-        # slow objects barely move between frames, so the walked distance is mostly centroid jitter
-        straight = net / walked if walked > 0 else 0.0
-        return rms <= max_rms_px and (straight >= min_straight or walked < 1.5 * len(self.raw))
+        rms = math.sqrt(res / len(raw))
+        moved = math.hypot(*sl) * (ts[-1] - ts[0])
+        # Straightness on points about 0.2 s apart, so a slow object's centroid jitter between frames does not
+        # count as wandering - while a 'track' hopping between twinkling stars or noise still does.
+        pts, last = [], None
+        for r in raw:
+            if last is None or r[0] - last >= 0.2:
+                pts.append(r)
+                last = r[0]
+        if pts[-1] is not raw[-1]:
+            pts.append(raw[-1])
+        walked = sum(math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(pts, pts[1:]))
+        net = math.hypot(pts[-1][1] - pts[0][1], pts[-1][2] - pts[0][2])
+        return moved, rms, (net / walked if walked > 0 else 0.0)
+
+    def coherent(self, max_rms_px=1.6, min_straight=0.7, min_travel_px=8.0, min_snr=4.0):
+        """True when the detections lie along a steady path, as anything real crossing the sky does.
+
+        Camera grain, compression noise and twinkling stars can be strung into a 'track' by joining the
+        nearest speck in each frame, but they stay put or hop every which way. Require that the fitted path
+        itself (not the jitter) covers min_travel_px, clearly more than the scatter about it, and that the
+        distance covered is most of the distance walked. A slow object simply takes longer to confirm."""
+        moved, rms, straight = self.motion()
+        return (moved >= min_travel_px and rms <= max_rms_px and moved >= min_snr * rms
+                and straight >= min_straight)
 
     def miss(self, t):
         self.x, self.y = self.predict(t)
@@ -121,7 +138,8 @@ class MultiTracker:
             if not tr.confirmed and tr.hits >= c["confirm_hits"] \
                     and tr.hits / tr.age >= c["confirm_ratio"] and tr.max_travel >= c["min_travel_px"] \
                     and (not c.get("require_steady_motion", True)
-                         or tr.coherent(c.get("max_path_rms_px", 1.6), c.get("min_straightness", 0.7))):
+                         or tr.coherent(c.get("max_path_rms_px", 1.6), c.get("min_straightness", 0.7),
+                                        c["min_travel_px"])):
                 tr.confirmed = True
             keep.append(tr)
         self.tracks = keep
