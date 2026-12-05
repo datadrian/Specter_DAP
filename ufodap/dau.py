@@ -52,6 +52,7 @@ class DAU(threading.Thread):
         self.proc_ms = 0.0
         self.native_res = (self.W, self.H)
         self.pose = {"az": 0, "el": 0, "zoom": 1, "hfov": 58, "moving": False}
+        self.head_rate = 0.0          # deg/s the follow last asked of the head
         self.tracks = []
         self.jpeg = None
         self.jpeg_seq = 0
@@ -87,16 +88,27 @@ class DAU(threading.Thread):
         if lk:
             self.mission.on_lock_end(self, lk, why)
         self.lock = None
+        self.head_rate = 0.0
         self.no_autolock_until = time.time() + 3.0
         if ignore:
             self.ignored_tracks.update(t.id for t in self.tracks if t.confirmed)
         self.ptz.stop()
+        self._widen()
+
+    def _widen(self):
+        """Back out to the wide view where the camera points, once a lock has ended zoomed in: searching for
+        the next target, or the same one again, needs the whole view."""
+        p = self.pose
+        if p.get("zoom", 1.0) > 1.05 and self.follow and not self.manual and not self.calibrating and not self.photo:
+            self.ptz.goto(p["az"], p["el"], 1.0)
 
     def mode_label(self):
         if self.lock:
             if self.lock.misses > 0:
                 return "COAST"
-            return "FOLLOW" if self.follow else "TRACK"
+            if not self.follow:
+                return "TRACK"
+            return "ACQUIRE" if getattr(self.lock, "phase", "ACQUIRE") == "ACQUIRE" else "FOLLOW"
         if self.manual:
             return "MANUAL"
         return "SEARCH" if self.armed else "STANDBY"
@@ -244,9 +256,13 @@ class DAU(threading.Thread):
         px, py = pred or lk.predict(ts)
         size = max(lk.w, lk.h)
         roi = self.tc["lock_roi_px"] + size * 2 + min(lk.misses, 4) * 6
+        # While the head moves, any error in the video delay misplaces the prediction by speed x that error.
+        roi += min(200.0, getattr(self, "head_rate", 0.0) * self.tc.get("lock_roi_slew_s", 0.2) / hfov * W)
         dets = self.det.detect_local(gray, px, py, roi, obj_size=size)
         dets = self._drop_fixed_sky(lk, dets, ts, pose)
         found = lk.update(dets, ts, max(25.0, size * 2), pred)
+        if not found:
+            lk.last_miss_t = ts
         if found:
             az, el = geo.pixel_to_azel(lk.x, lk.y, W, H, pose["az"], pose["el"], hfov)
             lk.add_azel(ts, az, el)
@@ -282,7 +298,7 @@ class DAU(threading.Thread):
         self.track_err = (round(geo.wrap180(lk.az - pose["az"]) * math.cos(math.radians(lk.el)) / hfov, 4),
                           round((lk.el - pose["el"]) / hfov, 4))
         if self.follow and not self.calibrating and lk.misses < 15 and len(lk.azel) >= 2:
-            self._follow(lk, pose)
+            self._follow(lk, pose, ts)
 
     def _implausible(self, lk, ts, pose):
         """Why a held lock cannot be a real object in the sky, or None. Real aircraft, satellites, meteors
@@ -385,54 +401,126 @@ class DAU(threading.Thread):
 
     def _drop_lock(self, ts):
         self.lock = None
+        self.head_rate = 0.0
         self.last_lock_end = ts
         self.went_home = False
         self.no_autolock_until = ts + 1.0
         self.ptz.stop()
+        self._widen()
         self.det.reset()
         self.mt.clear()
 
-    def _follow(self, lk, pose):
+    def _follow(self, lk, pose, ts=None):
+        """Point the head at the locked target in two phases.
+
+        ACQUIRE: a new lock is usually well off centre. The head comes round gently, at no more than a tenth of
+        the view per second and at a low gain, so it neither overshoots nor smears the target out of the
+        search window, and it stops if the target goes missing rather than carry on at a guessed rate.
+        TRACK: once the target has sat near the centre for a moment, the full gain and feed-forward hold it
+        there, and the zoom closes in a step at a time for as long as the target is slow and steady enough."""
         fc = self.fc
-        raz, rel, tot = lk.rate
-        # Aim where the target will be once the head has reacted (measured lag + frame delay).
-        lead = float(self.cam["ptz"].get("lag_s", 0.0)) + self.video_latency + float(fc.get("lead_s", 0.0))
+        t = ts if ts is not None else lk.t
+        # The feed-forward rate comes from a longer stretch of track than the lock's own: steadier, and much
+        # less able to feed the head's own motion back into itself when the video delay is not quite right.
+        raz, rel, tot = geo.angular_rate(lk.azel, fc.get("ff_rate_span_s", 1.2)) if len(lk.azel) >= 3 else lk.rate
+        hf = pose["hfov"]
+        lag = max(float(self.cam["ptz"].get("lag_s", 0.0)), float(fc.get("min_head_lag_s", 0.35)))
+        # Aim where the target will be once the head has reacted (its lag + the frame delay).
+        lead = lag + self.video_latency + float(fc.get("lead_s", 0.0))
+        trusted = lk.hits > 8                      # enough of a track to believe its rate
+        if not trusted:
+            raz = rel = 0.0
         err_az = geo.wrap180(lk.az + raz * lead - pose["az"])
         err_el = lk.el + rel * lead - pose["el"]
-        db = pose["hfov"] * fc["deadband_frac"]
-        if abs(err_az) * math.cos(math.radians(lk.el)) < db and abs(err_el) < db and tot < db:
+        cosel = math.cos(math.radians(lk.el))
+        off = math.hypot(err_az * cosel, err_el) / hf          # pointing error as a fraction of the view
+        # Phase
+        if not hasattr(lk, "phase"):
+            lk.phase, lk.centred_since, lk.phase_t, lk.err_hist = "ACQUIRE", None, t, deque(maxlen=120)
+        if lk.misses == 0:
+            lk.err_hist.append((t, off * hf))
+        if lk.phase == "ACQUIRE":
+            if off < fc.get("acquire_centre_frac", 0.08) and lk.misses == 0 and trusted:
+                lk.centred_since = lk.centred_since or t
+                if t - lk.centred_since >= fc.get("acquire_settle_s", 0.8):
+                    lk.phase, lk.phase_t = "TRACK", t
+                    self.mission.say(self.name, f"TGT-{lk.id:03d} centred, tracking")
+            else:
+                lk.centred_since = None
+        elif off > fc.get("reacquire_frac", 0.3):
+            lk.phase, lk.phase_t, lk.centred_since = "ACQUIRE", t, None
+        acquiring = lk.phase == "ACQUIRE"
+        db = hf * fc["deadband_frac"]
+        if abs(err_az) * cosel < db and abs(err_el) < db and tot < db:
             err_az = err_el = 0.0
-        kff = fc["kff"] if lk.hits > 8 else 0.3
         # Stability: the head answers a command only after the video delay plus its own lag. Gain x that delay
-        # must stay well below ~1.5 or each correction overshoots further than the last.
-        tau = self.video_latency + max(float(self.cam["ptz"].get("lag_s", 0.0)), float(fc.get("min_head_lag_s", 0.35)))
-        kp = min(fc["kp"], fc.get("max_loop_gain", 0.6) / max(0.05, tau))
+        # must stay well below ~1.5 or each correction overshoots further than the last; lower still while
+        # acquiring, so the first approach comes in without passing the target.
+        tau = self.video_latency + lag
+        loop_gain = fc.get("acquire_loop_gain", 0.35) if acquiring else fc.get("max_loop_gain", 0.6)
+        kp = min(fc["kp"], loop_gain / max(0.05, tau))
+        kff = fc["kff"] if trusted else 0.0
         if lk.misses >= 3:
-            kp = 0.0          # coasting: carry on at the target's rate, don't chase a guessed position
+            kp = 0.0          # coasting: don't chase a guessed position
+            if acquiring:
+                kff = 0.0     # nor carry on round the sky after something only just found: wait for it
         rate_az = kp * err_az + kff * raz
         rate_el = kp * err_el + kff * rel
         # Never slew much faster than the target itself moves: a small, slow object 20 deg away is not worth
-        # whipping the camera across the sky for, and a runaway can't build up.
-        cap = fc.get("max_slew_factor", 1.5) * min(tot, self.tc.get("max_target_rate_dps", 10.0)) + 0.25 * pose["hfov"]
+        # whipping the camera across the sky for, and a runaway can't build up. While acquiring the head
+        # crosses the view no faster than ~a tenth of it a second, slow enough to keep the target in sight.
+        slew = fc.get("acquire_slew_frac", 0.1) if acquiring else fc.get("track_slew_frac", 0.25)
+        cap = fc.get("max_slew_factor", 1.5) * min(tot, self.tc.get("max_target_rate_dps", 10.0)) + slew * hf
         sp = math.hypot(rate_az * math.cos(math.radians(pose["el"])), rate_el)
         if sp > cap > 0:
             rate_az, rate_el = rate_az * cap / sp, rate_el * cap / sp
         if pose["el"] <= fc.get("min_el", -2.0) and rate_el < 0:
             rate_el = 0.0     # never into the ground
-        zoom_rate = 0.0
-        if self.auto_zoom and lk.misses == 0 and lk.hits > 25:
-            frac = max(lk.w, lk.h) / self.W
-            off = math.hypot(err_az * math.cos(math.radians(lk.el)), err_el) / pose["hfov"]
-            want = fc.get("auto_zoom_target_frac", 0.035)
-            zmax = fc.get("auto_zoom_max", 12.0)
-            if off < 0.08:
-                if frac < want * 0.7 and pose["zoom"] < zmax:
-                    zoom_rate = 0.35
-                elif frac > want * 2.0 and pose["zoom"] > 1.05:
-                    zoom_rate = -0.35
-            elif off > 0.3 and pose["zoom"] > 1.05:
-                zoom_rate = -0.6
+        self.head_rate = math.hypot(rate_az * math.cos(math.radians(pose["el"])), rate_el)
+        zoom_rate = self._auto_zoom(lk, pose, off, t) if self.auto_zoom else 0.0
         self.ptz.set_rates(rate_az, rate_el, zoom_rate, hold=0.4)
+
+    def zoom_limit(self, lk, pose):
+        """The most zoom this target allows: the view must stay wide enough that the target takes several
+        seconds to cross half of it, and that the tracking wobble stays a small part of it."""
+        fc = self.fc
+        tot = lk.rate[2]
+        hf, z = pose["hfov"], max(1.0, pose["zoom"])
+        recent = [e for t_, e in lk.err_hist if lk.t - t_ <= 3.0]
+        wobble = math.sqrt(sum(e * e for e in recent) / len(recent)) if recent else hf
+        need = max(2.0 * tot * fc.get("zoom_cross_s", 4.0),      # deg of view the target's speed needs
+                   wobble / fc.get("zoom_wobble_frac", 0.05),
+                   float(fc.get("zoom_min_hfov_deg", 1.5)))
+        return max(1.0, min(float(fc.get("auto_zoom_max", 12.0)), z * hf / need))
+
+    def _auto_zoom(self, lk, pose, off, t):
+        """Close in a step at a time on a centred, steady target; back out at once when it slips."""
+        fc = self.fc
+        z = pose["zoom"]
+        zs = getattr(lk, "zoom", None)
+        if zs is None:
+            zs = lk.zoom = {"until": 0.0, "dir": 0, "next": t + fc.get("zoom_dwell_s", 1.8), "limit": 1.0}
+        frac = max(lk.w, lk.h) / self.W
+        want = fc.get("auto_zoom_target_frac", 0.035)
+        limit = self.zoom_limit(lk, pose)
+        zs["limit"] = limit
+        slipping = lk.misses >= 2 or off > fc.get("zoom_out_frac", 0.2) or lk.phase != "TRACK"
+        if z > 1.05 and (slipping or z > limit * 1.25 or frac > want * 2.5):
+            zs.update(dir=-1, until=t + 0.3, next=t + fc.get("zoom_dwell_s", 1.8))
+            return -1.0
+        if t < zs["until"]:
+            return zs["dir"] * fc.get("zoom_in_rate", 0.2)
+        if zs["dir"]:
+            zs["dir"] = 0
+        steady = (lk.phase == "TRACK" and t - lk.phase_t > 1.0 and lk.misses == 0 and off < 0.06
+                  and t - getattr(lk, "last_miss_t", 0.0) > 1.5)
+        if steady and t >= zs["next"] and z < limit / 1.2 and frac < want:
+            # one step: a short pulse of zoom (the head carries on for a moment after it), then a pause to see
+            # that the lock held and the wobble stayed small before the next
+            zs.update(dir=1, until=t + fc.get("zoom_pulse_s", 1.2),
+                      next=t + fc.get("zoom_pulse_s", 1.2) + fc.get("zoom_dwell_s", 1.8))
+            return fc.get("zoom_in_rate", 0.2)
+        return 0.0
 
     def _no_signal(self):
         img = np.zeros((self.H, self.W, 3), np.uint8)

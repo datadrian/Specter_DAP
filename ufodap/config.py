@@ -100,6 +100,7 @@ DEFAULT = {
         "max_misses": 8,
         "lock_max_misses": 45,
         "lock_roi_px": 90,
+        "lock_roi_slew_s": 0.2,        # the search window also widens by the head speed x this (delay error)
         # Sanity limits on a held lock. Breaking one drops the lock, stops the camera and marks the event REJECTED.
         "min_target_el": 0.0,          # below the horizon is not a sky object
         "max_target_rate_dps": 10.0,   # faster than this for 0.5 s (a close bird, or the lock riding the camera's own motion)
@@ -121,7 +122,7 @@ DEFAULT = {
         "min_el": -2.0,                # never drive the head below this elevation
         # Seconds to keep following a target identified as a known aircraft before
         # releasing it and ignoring that aircraft for skip_identified_s (0 = never).
-        "release_identified_s": 20,
+        "release_identified_s": 45,
         "skip_identified_s": 180,
         "return_home_s": 10,
         "auto_zoom": True,
@@ -131,6 +132,24 @@ DEFAULT = {
         "auto_cue": True,
         # Extra seconds to lead a moving target, on top of the measured head lag and video delay.
         "lead_s": 0.0,
+        # Acquiring a new lock: come round gently (gain x delay 0.35, at most a tenth of the view per second)
+        # until the target has sat within 8% of the centre for 0.8 s; back to acquiring if it slips 30% off.
+        "acquire_loop_gain": 0.35,
+        "acquire_slew_frac": 0.1,
+        "track_slew_frac": 0.25,
+        "acquire_centre_frac": 0.08,
+        "acquire_settle_s": 0.8,
+        "reacquire_frac": 0.3,
+        # Auto zoom closes in by short pulses with a pause after each, only while the target is centred and
+        # steady. The view is kept wide enough that the target takes zoom_cross_s to cross half of it and the
+        # tracking wobble stays under zoom_wobble_frac of it. It backs out when the target slips 20% off.
+        "zoom_cross_s": 4.0,
+        "zoom_wobble_frac": 0.05,
+        "zoom_min_hfov_deg": 1.5,
+        "zoom_pulse_s": 1.2,         # ~x1.3 a step on the real head
+        "zoom_dwell_s": 1.8,
+        "zoom_in_rate": 0.2,
+        "zoom_out_frac": 0.2,
     },
     "record": {
         "pre_s": 4.0,

@@ -264,7 +264,7 @@ def draw(img, dau, pose, ts, tracks, lock, aircraft, recording, mission_state):
     ptz = "ACTIVE" if pose.get("cmd_active") or pose.get("moving") else "IDLE"
     text(img, f"AZ {pose['az']:07.3f}  EL {pose['el']:06.3f}  Z {pose['zoom']:4.1f}x  "
               f"FOV {hfov:5.2f}x{vfov:5.2f}  PTZ {ptz}", (10, h - 10), 0.45, WHITE)
-    mcol = RED if mode in ("TRACK", "FOLLOW") else (AMBER if mode == "COAST" else GREEN)
+    mcol = RED if mode in ("TRACK", "FOLLOW", "ACQUIRE") else (AMBER if mode == "COAST" else GREEN)
     text(img, mode, (w - 250, h - 10), 0.5, mcol, 1)
     if recording:
         if int(ts * 2) % 2 == 0:

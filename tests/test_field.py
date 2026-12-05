@@ -20,6 +20,8 @@ from ufodap.adsb import SBSFeed  # noqa: E402
 from ufodap.calibrate import Calibrator  # noqa: E402
 from ufodap.recorder import _redact  # noqa: E402
 from ufodap.sim import SimCameraSource, SimPTZ, SimWorld  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import followsim  # noqa: E402
 
 CFG = config.deep_merge(config.DEFAULT, {})
 utc = lambda *a: calendar.timegm(a + (0,) * (9 - len(a)))
@@ -741,63 +743,75 @@ class LockHolding(unittest.TestCase):
 class FollowSanity(unittest.TestCase):
     """The follow can't drag the camera round the sky or into the ground."""
 
-    def _loop(self, fc_over, head_lag, vlat=0.3, T=20.0, dt=1 / 30):
-        import copy
-        from collections import deque
-        from ufodap.dau import DAU
-        cfg = config.load(None)
-        fc = copy.deepcopy(cfg["follow"])
-        fc.update(fc_over)
-        fc["auto_zoom"] = False
-        cmds, st = deque(), {"t": 0.0}
+    # Last night's settings: full gain from the first frame, no slew limits, a short feed-forward window.
+    OLD = {"kp": 2.2, "max_loop_gain": 99, "acquire_loop_gain": 99, "acquire_slew_frac": 99,
+           "track_slew_frac": 99, "max_slew_factor": 99, "ff_rate_span_s": 0.6, "min_el": -99}
+    PLANE = staticmethod(lambda t: (198.0 + 0.45 * t, 18.0 - 0.05 * t))    # 27 deg off the home view
+    SAT = staticmethod(lambda t: (200.0 + 2.0 * t, 20.0 + 0.6 * t))
 
-        class P:
-            def set_rates(self, a, e, z, hold=0.4):
-                cmds.append((st["t"] + head_lag, a, e))
+    def test_old_settings_overshoot_and_lose_the_plane(self):
+        # The model reproduces what the real camera did: swing past, lose it, never zoom.
+        r, log = followsim.run(self.PLANE, T=20, fc_over=self.OLD)
+        self.assertIsNotNone(r["lost_at"])
+        self.assertGreater(followsim.overshoot(log, self.PLANE, (225.5, 31.2)), 20)
+        self.assertLess(r["max_zoom"], 1.05)
 
-        class S:
-            pass
-        s = S()
-        s.fc, s.tc, s.cam, s.video_latency, s.auto_zoom, s.W, s.ptz = \
-            fc, cfg["track"], {"ptz": {"lag_s": 0.0}}, vlat, False, 1280, P()
+    def test_a_far_off_plane_is_acquired_gently_then_zoomed_in_steps(self):
+        r, log = followsim.run(self.PLANE, T=40)
+        self.assertIsNone(r["lost_at"])
+        self.assertLess(followsim.overshoot(log, self.PLANE, (225.5, 31.2)), 1.0)
+        self.assertLess(r["track_t"], 12)
+        self.assertEqual(r["misses"], 0)
+        self.assertGreater(r["end_zoom"], 6)
+        # no zoom before the target is centred, then the zoom rises in steps with pauses between
+        self.assertTrue(all(row[3] < 1.01 for row in log if row[0] < r["track_t"]))
+        zooming = [row[3] for row in log]
+        self.assertTrue(all(b >= a - 1e-6 for a, b in zip(zooming, zooming[1:])))
+        flat = sum(1 for a, b in zip(zooming, zooming[1:]) if r["track_t"] < 30 and abs(b - a) < 1e-6)
+        self.assertGreater(flat, len(zooming) // 3)
+        self.assertLess(r["worst_frac"], 0.15)                 # stays well inside the view as it closes in
 
-        class L:
-            pass
-        lk = L()
-        lk.hits, lk.misses, lk.w, lk.h, lk.azel = 30, 0, 5, 5, deque(maxlen=200)
-        az, el, ra, re, hist, travel, lowest, worst = 226.0, 32.0, 0.0, 0.0, deque(), 0.0, 90.0, 0.0
-        t = 0.0
-        while t < T:
-            st["t"] = t
-            while cmds and cmds[0][0] <= t:
-                _, ra, re = cmds.popleft()
-            naz, nel = az + ra * dt, max(-30.0, min(90.0, el + re * dt))
-            travel += abs(naz - az) * math.cos(math.radians(el)) + abs(nel - el)
-            az, el = naz, nel
-            hist.append((t, az, el))
-            lowest = min(lowest, el)
-            tv = t - vlat                                     # the frame being processed is this old
-            if tv > 0:
-                lk.az, lk.el = 228.0 + 2.0 * tv, 18.0 + 0.3 * tv
-                lk.azel.append((tv, lk.az, lk.el))
-                lk.rate = geo.angular_rate(lk.azel)
-                then = next(h for h in reversed(hist) if h[0] <= tv)
-                DAU._follow(s, lk, {"az": then[1], "el": then[2], "hfov": 58.0})
-                if t > 8:
-                    worst = max(worst, math.hypot((228 + 2 * t - az) * math.cos(math.radians(el)), 18 + 0.3 * t - el))
-            t += dt
-        return worst, travel, lowest
+    def test_zoom_is_limited_by_the_target_speed(self):
+        r, _ = followsim.run(self.SAT, T=40)
+        self.assertIsNone(r["lost_at"])
+        self.assertLess(r["max_zoom"], 5.0)                    # 2 deg/s: the view stays ~16 deg or wider
+        r, _ = followsim.run(lambda t: (215.0 + 5.0 * t, 25.0), T=30)
+        self.assertIsNone(r["lost_at"])
+        self.assertLess(r["max_zoom"], 2.0)
+
+    def test_a_wrong_video_delay_does_not_lose_the_target(self):
+        for true, assumed in ((0.55, 0.3), (0.3, 0.55)):
+            for tg in (self.PLANE, self.SAT):
+                r, _ = followsim.run(tg, T=30, vlat_true=true, vlat_assumed=assumed)
+                self.assertIsNone(r["lost_at"])
+                self.assertLess(r["worst_frac"], 0.2)
 
     def test_a_slow_head_does_not_make_the_follow_run_away(self):
-        # A satellite-like target 14 deg below the centre of the view, a head that answers 0.4-0.6 s late.
-        old = self._loop({"kp": 2.2, "max_loop_gain": 99, "max_slew_factor": 99, "min_el": -99}, 0.6)
-        self.assertGreater(old[1], 500)                     # the old settings: dragged round the sky ...
-        self.assertLess(old[2], -5)                          # ... and into the ground
-        for lag in (0.2, 0.4, 0.6):
-            worst, travel, lowest = self._loop({}, lag)
-            self.assertLess(worst, 1.5)                      # holds the target
-            self.assertLess(travel, 100)
-            self.assertGreater(lowest, 10)
+        for lag in (0.2, 0.4, 0.8):
+            r, log = followsim.run(self.SAT, T=30, head_lag=lag)
+            self.assertIsNone(r["lost_at"])
+            self.assertGreater(min(row[2] for row in log), 10)   # never down toward the ground
+
+    def test_calibration_measures_the_video_delay_from_the_picture(self):
+        rng = np.random.default_rng(3)
+        scene = cv2.GaussianBlur(rng.random((900, 2400)).astype(np.float32) * 255, (0, 0), 2)
+        hfov, delay = 56.0, 0.55
+        head = lambda t: (10.0 * min(max(t - 1.0, 0), 1.5) - 10.0 * min(max(t - 4.0, 0), 1.5),
+                          6.0 * min(max(t - 7.0, 0), 1.2))
+
+        def view(t):
+            a, e = head(t)
+            x, y = int(round(900 + a * 480 / hfov)), int(round(300 - e * 480 / hfov))
+            return scene[y:y + 270, x:x + 480].copy()
+        frames = [(t, view(t - delay)) for t in np.arange(0.6, 10.0, 1 / 15)]
+        poses = {t: (t, *head(t), 1.0) for t in np.arange(0.0, 10.0, 0.1)}
+        runs = [(1.0, 3.6), (4.0, 6.6), (7.0, 9.4)]
+        d, contrast = Calibrator.video_delay(frames, poses, runs, hfov)
+        self.assertAlmostEqual(d, delay, delta=0.05)
+        self.assertGreater(contrast, 3)
+        blank = [(t, np.full((270, 480), 80, np.float32)) for t, _ in frames]
+        d, contrast = Calibrator.video_delay(blank, poses, runs, hfov)
+        self.assertTrue(d is None or contrast < 3)          # an empty sky: no measurement
 
     def test_impossible_locks_are_rejected(self):
         from collections import deque

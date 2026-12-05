@@ -89,7 +89,14 @@ Results go to `data/photos/<date>/<time>_<mode>/`: `deep.png` (16-bit), `deep.jp
   target fades, the lock coasts briefly and is then lost, so it doesn't wander off on noise.
 * **Follow**: tracking is done in az/el (world angles), not pixels. The PTZ is driven by
   angular error plus the target's own angular rate (feed-forward), so the camera's own motion
-  doesn't confuse the tracker.
+  doesn't confuse the tracker. A new lock starts in **ACQUIRE**: the head comes round gently (at most a
+  tenth of the view per second, at low gain) so it doesn't swing past the target or lose it on the way,
+  and stops if the target goes missing. Once the target has sat near the centre, **FOLLOW** holds it there
+  and **auto zoom** closes in one short step at a time, pausing after each to check the lock held. How far
+  it zooms depends on the target: the view stays wide enough that the target needs ~4 s to cross half of
+  it, and the tracking wobble stays small within it. It backs out as soon as the target slips, and goes
+  back to the wide view when the lock ends. All of this depends on the camera's **video delay** being
+  right (calibration measures it from the picture's own motion; the 5A825 shows ~0.55 s).
 * **Rule-outs**: ADS-B aircraft (by angle, and in 3D once triangulated), moon/sun, slow
   sidereal-like drift (stars/planets), bird (close and slow), satellite (very high).
   Identified aircraft are followed for `release_identified_s`, then dropped and ignored.

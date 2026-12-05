@@ -572,14 +572,106 @@ class Calibrator(threading.Thread):
         head_lag = (t_head - t_cmd) if t_head else None
         return rate, head_lag, (t_img - t_cmd) if t_img else None
 
+    def _collect_motion(self):
+        """Record every processed frame (arrival time, small grey picture) and the head's readout while the
+        speed runs move the head, for measuring the video delay."""
+        frames, poses = [], {}
+
+        def tap(ts, full, pose):
+            g = cv2.cvtColor(cv2.resize(full, (480, 270), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            frames.append((ts + self.d.video_latency, g.astype(np.float32)))
+            for h in list(getattr(self.ptz, "hist", [])):
+                poses[h[0]] = h
+        return frames, poses, tap
+
+    @staticmethod
+    def video_delay(frames, poses, runs, hfov):
+        """The delay that best lines the picture's own motion up with the head's readout.
+
+        frames: [(arrival t, grey)], poses: [(t, az, el, zoom)] from the head, runs: [(t_start, t_end)].
+        The shift of the whole picture from frame to frame (phase correlation) gives where the view pointed;
+        compared with the readout at arrival - delay, the residual is smallest at the true delay. Returns
+        (delay s, how much better the best fit is than a typical one), or (None, 0) if the view had too little
+        detail to follow."""
+        if len(poses) < 10 or len(frames) < 20:
+            return None, 0.0
+        P = np.array(sorted(poses.values()))
+        ht, haz, hel = P[:, 0], np.degrees(np.unwrap(np.radians(P[:, 1]))), P[:, 2]
+        win = cv2.createHanningWindow((480, 270), cv2.CV_32F)
+        segs = []
+        for t0, t1 in runs:
+            fr = [f for f in frames if t0 - 0.3 <= f[0] <= t1 + 0.4]
+            if len(fr) < 10:
+                continue
+            T, X, Y = [fr[0][0]], [0.0], [0.0]
+            for (_, a), (tb, b) in zip(fr, fr[1:]):
+                (dx, dy), _ = cv2.phaseCorrelate(a, b, win)
+                T.append(tb)
+                X.append(X[-1] + dx)
+                Y.append(Y[-1] + dy)
+            segs.append((np.array(T), np.array(X) * hfov / 480, np.array(Y) * hfov / 480))
+        if not segs:
+            return None, 0.0
+        res = []
+        delays = np.arange(0.0, 1.6, 0.01)
+        for dly in delays:
+            err = 0.0
+            for T, X, Y in segs:
+                m = (T - dly > ht[0]) & (T - dly < ht[-1])
+                if m.sum() < 8:
+                    err += 1e9
+                    continue
+                for img, h in ((X[m], np.interp(T[m] - dly, ht, haz)), (Y[m], np.interp(T[m] - dly, ht, hel))):
+                    if np.ptp(h) < 0.5:
+                        continue
+                    A = np.c_[h, np.ones_like(h)]
+                    c, *_ = np.linalg.lstsq(A, img, rcond=None)
+                    # the picture must move about as far as the head did (opposite way): else it slipped
+                    if not 0.6 < abs(c[0]) < 1.6:
+                        err += float(np.sum((img - img.mean()) ** 2))
+                    else:
+                        err += float(np.sum((A @ c - img) ** 2))
+            res.append(err)
+        res = np.array(res)
+        k = int(np.argmin(res))
+        if res[k] >= 1e9:
+            return None, 0.0
+        contrast = float(np.median(res) / max(1e-9, res[k]))
+        return float(delays[k]), contrast
+
     def step_speed(self):
         _, az, el, _ = self.true_pose()
         res, lags_h, lags_v = {}, [], []
+        frames, poses, tap = self._collect_motion()
+        runs = []
+        self.d.taps.append(tap)
+        try:
+            self._speed_runs(az, el, res, lags_h, lags_v, runs)
+        finally:
+            if tap in self.d.taps:
+                self.d.taps.remove(tap)
+        if lags_h:
+            res["head_lag_s"] = round(float(np.median(lags_h)), 3)
+        if not self.d.simulated:
+            dly, contrast = self.video_delay(frames, poses, runs, self.d.pose["hfov"])
+            if dly is not None and contrast > 3.0:
+                res["video_latency_s"] = round(dly, 3)
+            else:
+                self.note("video delay: too little detail in view to measure it (point at scenery or a starry "
+                          "patch and run again); keeping " + f"{self.d.video_latency:.2f} s", ok=False)
+        self.note(f"speed: pan x{res['pan_gain']:.2f}, tilt x{res['tilt_gain']:.2f} of commanded; head lag "
+                  f"{res.get('head_lag_s', '?')} s, video delay {res.get('video_latency_s', 'n/a')} s")
+        self.result["speed"] = res
+
+    def _speed_runs(self, az, el, res, lags_h, lags_v, runs):
         for axis, speeds in (("pan", (10.0, 30.0)), ("tilt", (8.0, -8.0))):
             gains = []
             for sp in speeds:
                 self._check()
+                t_run = time.time()
                 rate, hl, vl = self._run_axis(sp if axis == "pan" else 0.0, sp if axis == "tilt" else 0.0)
+                time.sleep(1.3)                  # let the head stop, and the video show it, before going back
+                runs.append((t_run, time.time()))
                 gains.append(rate / sp)
                 if hl is not None:
                     lags_h.append(hl)
@@ -592,15 +684,6 @@ class Calibrator(threading.Thread):
             res[f"{axis}_gain"] = round(g, 4)
             res[f"{axis}_gains"] = [round(x, 3) for x in gains]
             res[f"max_{axis}_dps"] = round(self.p[f"max_{axis}_dps"] * abs(g), 2)
-        if lags_h:
-            res["head_lag_s"] = round(float(np.median(lags_h)), 3)
-        if lags_v and not self.d.simulated:
-            # the picture shows the move later than the head reports it by the video delay
-            res["video_latency_s"] = round(max(0.0, min(2.0, float(np.median(lags_v)) - res.get("head_lag_s", 0.0)
-                                                         + self.d.video_latency)), 3)
-        self.note(f"speed: pan x{res['pan_gain']:.2f}, tilt x{res['tilt_gain']:.2f} of commanded; head lag "
-                  f"{res.get('head_lag_s', '?')} s, video delay {res.get('video_latency_s', 'n/a')} s")
-        self.result["speed"] = res
 
     # ------------------------------------------------------------ results
     def summary(self):
