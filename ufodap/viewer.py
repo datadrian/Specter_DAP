@@ -86,7 +86,13 @@ class ViewRenderer(threading.Thread):
         if hide:
             img = osdclean.clean(img, hide, inplace=True)
         if night:
-            nv = self.night.setdefault((night, hq), NightView())
+            nv = self.night.get((night, hq))
+            if nv is None:
+                # levels and hot pixels measured by the star check, if it has been run
+                p = self.dau.cam.get("night_view") or {}
+                nv = NightView(black_sigma=float(p.get("black_sigma_hq" if w > self.STD_W else "black_sigma_std", 2.5)),
+                               hot=p.get("hot_pixels"))
+                self.night[(night, hq)] = nv
             img = nv.apply(img)
         # the overlay's dark top and bottom bars, then the overlay itself, scaled up from processing size
         bh = round(30 * h / overlay.shape[0])

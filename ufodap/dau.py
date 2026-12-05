@@ -33,6 +33,7 @@ class DAU(threading.Thread):
         self.auto_zoom = cfg["follow"].get("auto_zoom", True)
         self.debug_view = False
         self.sky_overlay = False         # label planets, stars, Moon and satellites on the video
+        self.tap = None                  # a star check collecting frames
         self.lock = None
         self.pending_lock = None
         self.no_autolock_until = 0.0
@@ -130,6 +131,9 @@ class DAU(threading.Thread):
                     full = osdclean.clean(full, hide, inplace=fresh)
             try:
                 self._process(ts, proc, full if full is not None else proc, meta)
+                tap = self.tap
+                if tap:                                # the star check collects full frames with their pose
+                    tap(ts, full if full is not None else proc, self.pose)
             except Exception:
                 log.exception("%s: processing error", self.id)
             self.proc_ms = 0.9 * self.proc_ms + 0.1 * (time.perf_counter() - t0) * 1000

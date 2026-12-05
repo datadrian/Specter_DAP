@@ -14,23 +14,48 @@ import cv2
 import numpy as np
 
 
+def residual(gray, smooth=True):
+    """The picture minus its local sky level: (residual, the picture as used, the sky level), all 8-bit."""
+    g = cv2.GaussianBlur(gray, (3, 3), 0) if smooth else gray   # takes the edge off single-pixel grain
+    h, w = g.shape
+    k = max(1, w // 160)
+    small = cv2.resize(g, (w // k, h // k), interpolation=cv2.INTER_AREA)
+    # local sky level: a median ignores the stars themselves, then a blur smooths it out
+    sky = cv2.blur(cv2.medianBlur(small, 5), (9, 9))
+    sky = cv2.resize(sky, (w, h), interpolation=cv2.INTER_LINEAR)
+    return cv2.subtract(g, sky), g, sky                         # saturates at 0: darker than the sky is black
+
+
+def measure_noise(g, sky):
+    """Grain, in grey levels: the robust spread of the picture about its sky level. Measured on the signed
+    difference, since the clipped residual is mostly 0 when the grain is only a level or two."""
+    s = (g[::4, ::4].astype(np.float32) - sky[::4, ::4].astype(np.float32)).ravel()
+    # A median of whole grey levels jumps in steps of a whole level; the spread of the middle 98% does not.
+    # (The middle 98% of a normal spread has 0.919 of its full standard deviation; stars are in the 2% cut.)
+    lo, hi = np.percentile(s, (1, 99))
+    core = s[(s >= lo) & (s <= hi)]
+    return float(core.std()) / 0.919 + 0.2
+
+
 class NightView:
-    def __init__(self, black_sigma=2.5, gamma=0.65, smooth=True):
+    # Wider pictures are worked at this width and scaled back up. The camera's grain is blotchy (its noise
+    # reduction and the video compression smear it), so at 4K most single-pixel dots are grain: the star check
+    # found ~2,000 grain dots a frame at 4K against ~100 at 1920, with the same stars showing.
+    WORK_W = 1920
+    def __init__(self, black_sigma=2.5, gamma=0.65, smooth=True, hot=None):
         self.black_sigma = black_sigma        # black point, in noise deviations above the local sky
         self.gamma = gamma
         self.smooth = smooth
+        self.hot = hot or []                  # hot pixels found by the star check, as fractions of width/height
+        self.hot_mask = None
         self.noise = None
         self.white = None
         self.lut = None
         self.n = 0
 
-    def _update(self, d):
-        """Re-measure the noise and the brightest stars every few frames and rebuild the lookup table."""
-        s = d[::6, ::6].astype(np.float32)
-        # d is the noise about the sky with everything below it clipped to 0, so half of it is 0: its 75th
-        # percentile is 0.674 deviations of the noise
-        noise = float(np.percentile(s, 75)) / 0.674 + 0.6
-        white = float(np.percentile(s, 99.97))
+    def _update(self, d, noise):
+        """Re-measure the brightest stars every few frames and rebuild the lookup table."""
+        white = float(np.percentile(d[::6, ::6], 99.97))
         if self.noise is None:
             self.noise, self.white = noise, white
         else:
@@ -51,16 +76,22 @@ class NightView:
 
     def apply(self, bgr):
         g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        if self.smooth:
-            g = cv2.GaussianBlur(g, (3, 3), 0)            # takes the edge off single-pixel grain; stars are wider
+        full = g.shape
+        if g.shape[1] > self.WORK_W:
+            g = cv2.resize(g, (self.WORK_W, round(g.shape[0] * self.WORK_W / g.shape[1])), interpolation=cv2.INTER_AREA)
         h, w = g.shape
-        k = max(1, w // 160)
-        small = cv2.resize(g, (w // k, h // k), interpolation=cv2.INTER_AREA)
-        # local sky level: a median ignores the stars themselves, then a blur smooths it out
-        sky = cv2.blur(cv2.medianBlur(small, 5), (9, 9))
-        sky = cv2.resize(sky, (w, h), interpolation=cv2.INTER_LINEAR)
-        d = cv2.subtract(g, sky)                           # saturates at 0: everything darker than the sky is black
+        d, g, sky = residual(g, self.smooth)
+        if self.hot:
+            if self.hot_mask is None or self.hot_mask.shape != d.shape:
+                m = np.zeros_like(d)
+                for fx, fy in self.hot:
+                    m[min(h - 1, int(fy * h)), min(w - 1, int(fx * w))] = 255
+                self.hot_mask = cv2.dilate(m, np.ones((3, 3), np.uint8))
+            d = cv2.subtract(d, self.hot_mask)             # a pixel stuck bright on the sensor is not a star
         if self.lut is None or self.n % 10 == 0:
-            self._update(d)
+            self._update(d, measure_noise(g, sky))
         self.n += 1
-        return cv2.cvtColor(cv2.LUT(d, self.lut), cv2.COLOR_GRAY2BGR)
+        out = cv2.LUT(d, self.lut)
+        if out.shape != full:
+            out = cv2.resize(out, (full[1], full[0]), interpolation=cv2.INTER_LINEAR)
+        return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR)

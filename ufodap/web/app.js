@@ -200,6 +200,7 @@ function buildCams(daus) {
         <button class="btn" data-v="night" title="Night view: black sky, stars and anything moving stand out (your screen only: detection and recordings use the normal picture)">NIGHT</button>
         <button class="btn" data-v="hq" title="Full resolution: the camera's own picture size instead of 1280×720 (more network and processing)">FULL RES</button>
         <button class="btn" data-v="fs" title="Fill the screen with this camera (Esc to leave)">⛶</button>
+        <button class="btn" data-c="star_check" title="Are the dots stars or the sensor? Watches the sky, nudges the camera a little and watches again: stars move with the sky, hot pixels stay put, grain comes and goes. Then sets the night view so the grain stays dark and masks the hot pixels (about 20 s, standby only)">STAR CHECK</button>
         <span class="sep"></span>
         <button class="btn warn" data-c="release" title="Drop the current target">RELEASE</button>
         ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>`}
@@ -276,6 +277,7 @@ function buildCams(daus) {
     $$("[data-c]", el).forEach(b => b.onclick = () => {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
+      if (c === "star_check") return api(c, { cam: d.id }).then(r => r.ok && toast("Star check: the camera nudges and comes back (~20 s). The result goes to the log."));
       if (["arm", "follow", "auto_zoom", "debug", "manual", "sky"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
     });

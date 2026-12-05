@@ -18,7 +18,9 @@ class App:
 
     def _build(self):
         if not self.rehearsal:
-            return Mission(self.cfg)
+            m = Mission(self.cfg)
+            m.save_config = lambda: cfgmod.save(self.cfg, self.cfg_path)
+            return m
         # Rehearsal: the same project and settings, but every camera and sensor is simulated.
         # Works on a copy, so the real configuration is never touched.
         cfg = copy.deepcopy(self.cfg)

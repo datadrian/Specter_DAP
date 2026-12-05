@@ -835,6 +835,47 @@ class FollowSanity(unittest.TestCase):
         self.assertIn("dragged the camera", why)
 
 
+class StarCheckSorting(unittest.TestCase):
+    def test_stars_hot_pixels_and_grain_are_told_apart(self):
+        from ufodap import starcheck
+        rng = np.random.default_rng(5)
+        W, H = 1920, 1080
+        pose_a = {"az": 200.0, "el": 30.0, "hfov": 58.0}
+        pose_b = {"az": 204.0, "el": 32.0, "hfov": 58.0}
+        sky = [(rng.uniform(190, 225), rng.uniform(16, 46), rng.uniform(40, 120)) for _ in range(150)]
+        hot = [(int(rng.uniform(100, W - 100)), int(rng.uniform(100, H - 100))) for _ in range(12)]
+
+        def frames(pose, err=(0.0, 0.0)):
+            out = []
+            for _ in range(8):
+                g = np.clip(rng.normal(30, 3, (H, W)), 0, 255).astype(np.float32)
+                for x, y in ((rng.integers(50, W - 50), rng.integers(50, H - 50)) for _ in range(400)):
+                    g[y, x] += rng.uniform(15, 30)                     # grain: a different place every frame
+                for az, el, b in sky:
+                    p = geo.azel_to_pixel(az, el, W, H, pose["az"] + err[0], pose["el"] + err[1], 58.0)
+                    if p and 5 < p[0] < W - 5 and 5 < p[1] < H - 5:
+                        cv2.circle(g, (int(p[0]), int(p[1])), 1, float(30 + b), -1)
+                for x, y in hot:
+                    g[y, x] = 200
+                out.append(np.clip(g, 0, 255).astype(np.uint8))
+            return out
+        valid = np.ones((H, W), bool)
+        sa, grain_a, noise, _, _ = starcheck.steady_and_grain(frames(pose_a), valid)
+        # the head reports its angles a little off (0.15 deg): the check must find that itself
+        sb, grain_b, _, seen_b, n_b = starcheck.steady_and_grain(frames(pose_b, (0.15, -0.1)), valid)
+        stars, hotk, unsure, corr = starcheck.classify(sa, sb, pose_a, pose_b, W, H, seen_b, n_b)
+        self.assertGreater(len(stars), 60)
+        self.assertGreaterEqual(len(hotk), 10)
+        self.assertLess(len(unsure), 0.15 * len(stars))
+        hot_found = {(int(sa[k, 0]), int(sa[k, 1])) for k in hotk}
+        self.assertTrue(all(any(abs(x - hx) <= 2 and abs(y - hy) <= 2 for hx, hy in hot) for x, y in hot_found))
+        self.assertGreater(np.mean([len(f) for f in grain_a]), 50)       # plenty of grain was there to see
+        pick, at_cur, _ = starcheck.choose_sigma(sa[stars, 2], grain_a + grain_b, 2.5)
+        self.assertLessEqual(pick[1], max(2.0, 0.2 * (pick[1] + pick[2])))  # at least 4 in 5 dots shown are stars ...
+        self.assertGreater(pick[2], 0.5 * len(stars))                   # ... and most stars are still shown
+        self.assertGreater(at_cur[1], pick[1])                          # the old black point showed more grain
+
+
 class NightViewSteady(unittest.TestCase):
     def test_smeared_stars_do_not_turn_the_grain_up(self):
         from ufodap.nightview import NightView

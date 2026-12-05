@@ -95,6 +95,8 @@ class Mission:
         self.disk_free_gb = 999.0
         self.sky_cache = (0.0, [])
         self.overlay_cache = {}
+        self.star_checks = {}
+        self.save_config = None     # set by the app: writes the settings file (not in rehearsal)
         self.notifier = Notifier(cfg)
         self.satcat = astro.SatCatalog(cfg, self.data_dir, a["lat"], a["lon"], a["alt_m"])
 
@@ -788,6 +790,8 @@ class Mission:
             return self.camera_prep(d, cmd)
         elif cmd == "focus":
             return self.focus(d, c)
+        elif cmd == "star_check":
+            return self.star_check(d)
         elif cmd == "test_push":
             if not self.notifier.enabled:
                 return {"ok": False, "error": "set a push topic first"}
@@ -798,6 +802,25 @@ class Mission:
             self.sensors.disturb()
         else:
             return {"ok": False, "error": f"unknown command {cmd}"}
+        return {"ok": True}
+
+    def star_check(self, d):
+        """Tell stars from hot pixels and grain by nudging the camera, then set the night view's levels."""
+        from .starcheck import StarCheck
+        cur = self.star_checks.get(d.id)
+        if cur and cur.state == "running":
+            return {"ok": False, "error": "a star check is already running"}
+        if d.calibrating:
+            return {"ok": False, "error": "calibration is running"}
+        if self.live:
+            return {"ok": False, "error": "end the live session first (the check moves the camera)"}
+        if not d.connected:
+            return {"ok": False, "error": "no video from this camera"}
+        if d.lock:
+            return {"ok": False, "error": "release the target first"}
+        sc = StarCheck(d, self)
+        self.star_checks[d.id] = sc
+        sc.start()
         return {"ok": True}
 
     def calibrate(self, d, c):
