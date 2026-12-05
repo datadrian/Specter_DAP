@@ -1007,6 +1007,106 @@ class StarIdentify(unittest.TestCase):
         self.assertEqual(int(every[356:365, 636:645].max()), 0)  # Betelgeuse itself is left clear
 
 
+class StarPhotography(unittest.TestCase):
+    """Stacking geometry: the sky's turning, the warp between subs, the survey tiles and the sensor pattern."""
+
+    def setUp(self):
+        self.site = config.load(None)["sites"]["A"]
+
+    def test_sky_turns_like_the_catalogue(self):
+        from ufodap.photo import sky_rotation
+        cat = astro.StarCatalog.get()
+        t = 1796457900.0
+        _, a1, e1 = cat.azel(t, self.site["lat"], self.site["lon"], 3.0)
+        _, a2, e2 = cat.azel(t + 1800, self.site["lat"], self.site["lon"], 3.0)
+        up = (e1 > 20) & (e2 > 20)
+
+        def dirs(a, e):
+            a, e = np.radians(a), np.radians(e)
+            return np.stack([np.sin(a) * np.cos(e), np.cos(a) * np.cos(e), np.sin(e)], 1)
+        p = dirs(a1[up], e1[up]) @ sky_rotation(self.site["lat"], 1800).T
+        err = np.degrees(np.arccos(np.clip((p * dirs(a2[up], e2[up])).sum(1), -1, 1)))
+        self.assertLess(err.max(), 0.03)                       # refraction is all that differs
+
+    def test_warp_follows_a_star_across_a_re_aim(self):
+        from ufodap.photo import warp_to_ref, sky_rotation, pixels_to_dirs, dirs_to_real_pixels
+        w, h, lat = 1920, 1080, self.site["lat"]
+        fix = {"dx_deg": 0.3, "dy_deg": -0.2, "scale": 1.03, "rot_deg": -0.4}
+        ref = {"pose": {"az": 200.0, "el": 40.0, "hfov": 56.0}, "t": 0.0, "fix": fix}
+        cur = {"pose": {"az": 204.0, "el": 41.0, "hfov": 56.0}, "t": 900.0, "fix": fix}
+        H = warp_to_ref(ref, cur, w, h, lat)
+        for x, y in ((300, 200), (960, 540), (1700, 900)):
+            d = pixels_to_dirs(ref["pose"], w, h, [x], [y], fix) @ sky_rotation(lat, 900.0).T
+            px, py, _ = dirs_to_real_pixels(d, cur["pose"], w, h, fix)
+            q = H @ np.array([x, y, 1.0])
+            self.assertAlmostEqual(q[0] / q[2], px[0], delta=0.3)
+            self.assertAlmostEqual(q[1] / q[2], py[0], delta=0.3)
+
+    def test_survey_tiles_cover_the_sky(self):
+        from ufodap.photo import plan_tiles, sky_dome_dirs
+        for hfov in (56.1, 40.0):
+            tiles = plan_tiles(hfov, 16 / 9, 15.0)
+            dirs, inside = sky_dome_dirs(300)
+            d = dirs[inside]
+            d = d[np.degrees(np.arcsin(d[:, 2])) > 15]
+            cov = np.zeros(len(d), bool)
+            for az, el in tiles:
+                cov |= geo.dirs_to_pixels(d, 1280, 720, az, el, hfov)[2]
+            self.assertGreater(cov.mean(), 0.999, f"hfov {hfov}: {len(tiles)} tiles")
+            self.assertLess(len(tiles), 45)
+
+    def test_sensor_pattern_keeps_the_sensor_and_drops_the_stars(self):
+        from ufodap.photo import sensor_pattern
+        rng = np.random.default_rng(2)
+        fixed = np.zeros((200, 300, 3), np.float32)
+        fixed[50, 60] = 40.0                                   # a hot pixel
+        fixed[:, 150] = -6.0                                   # a dark column
+        samples = []
+        for k in range(5):
+            im = 30 + fixed + rng.normal(0, 1.0, fixed.shape).astype(np.float32)
+            cv2.circle(im, (100 + 20 * k, 120), 2, (90, 90, 90), -1)   # a star, somewhere else each time
+            samples.append(im.astype(np.float16))
+        p = sensor_pattern(samples)
+        self.assertGreater(p[50, 60].min(), 30)
+        self.assertLess(p[100, 150].max(), -3)
+        self.assertLess(np.abs(p[115:126, 95:145]).max(), 6)  # no stars in it
+        self.assertLess(np.abs(p[115:126, 155:185]).max(), 6)
+
+    def test_flatten_evens_out_tiles_shot_with_different_gain_and_colour(self):
+        from ufodap.photo import flatten
+        rng = np.random.default_rng(5)
+        base = rng.normal(0, 1, (270, 480, 3)).astype(np.float32)
+        a = 20 + 3 * base
+        b = np.array([40, 25, 60], np.float32) + np.array([6, 2, 9], np.float32) * base   # other gain and balance
+        b += np.linspace(0, 15, 480, dtype=np.float32)[None, :, None]                      # and a glow on one side
+        fa, fb = flatten(a), flatten(b)
+        for f in (fa, fb):
+            self.assertLess(np.abs(np.median(f[40:-40, 40:-40], axis=(0, 1))).max(), 0.15)
+            self.assertLess(np.abs(np.percentile(f[40:-40, 40:-40], 84, axis=(0, 1)) - 1).max(), 0.2)
+
+    def test_stack_of_drifting_sky_keeps_stars_sharp(self):
+        """Subs of a turning sky, warped onto the first: the star stays one sharp dot, the noise falls."""
+        from ufodap.photo import warp_to_ref, sky_rotation, pixels_to_dirs, dirs_to_real_pixels
+        w, h, lat = 640, 360, self.site["lat"]
+        pose = {"az": 180.0, "el": 45.0, "hfov": 10.0}
+        star = pixels_to_dirs(pose, w, h, [320], [180])
+        rng = np.random.default_rng(4)
+        ref = {"pose": pose, "t": 0.0, "fix": None}
+        acc = np.zeros((h, w), np.float32)
+        for k in range(16):
+            t = k * 20.0
+            px, py, _ = dirs_to_real_pixels(star @ sky_rotation(lat, t).T, pose, w, h)
+            im = rng.normal(20, 4, (h, w)).astype(np.float32)
+            cv2.circle(im, (int(round(px[0])), int(round(py[0]))), 1, 80, -1)
+            H = warp_to_ref(ref, {"pose": pose, "t": t, "fix": None}, w, h, lat)
+            acc += cv2.warpPerspective(im, H, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+        acc /= 16
+        self.assertGreater(abs(px[0] - 320) + abs(py[0] - 180), 10)   # the sky really moved
+        y, x = np.unravel_index(np.argmax(acc[20:-20, 20:-20]), acc[20:-20, 20:-20].shape)
+        self.assertLess(abs(x + 20 - 320) + abs(y + 20 - 180), 2.5)
+        self.assertLess(float(np.std(acc[40:120, 40:200])), 1.6)       # 4 -> ~1 after 16 subs
+
+
 class RfWaterfall(unittest.TestCase):
     """The engine keeps the waterfall whether or not a page is open, and a real receiver's survives a restart."""
 

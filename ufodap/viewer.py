@@ -26,8 +26,8 @@ class ViewRenderer(threading.Thread):
         self.cond = threading.Condition()
         self.frame = None            # (seq, full or proc frame, overlay, mask)
         self.frame_seq = 0
-        self.wanted = {}             # (night, hq) -> last time a page asked for it
-        self.out = {}                # (night, hq) -> (seq, jpeg)
+        self.wanted = {}             # (night, hq, clean) -> last time a page asked for it
+        self.out = {}                # (night, hq, clean) -> (seq, jpeg)
         self.out_cond = threading.Condition()
         self.night = {}              # one NightView per variant: each keeps its own running levels
         self.ms = 0.0
@@ -47,8 +47,8 @@ class ViewRenderer(threading.Thread):
             self.cond.notify()
 
     # -------------------------------------------------------------- page side
-    def wait(self, night, hq, after, timeout=2.0):
-        key = (bool(night), bool(hq))
+    def wait(self, night, hq, after, timeout=2.0, clean=False):
+        key = (bool(night), bool(hq), bool(clean))
         self.wanted[key] = time.time()
         with self.out_cond:
             self.out_cond.wait_for(lambda: self.out.get(key, (0, None))[0] > after, timeout)
@@ -75,7 +75,7 @@ class ViewRenderer(threading.Thread):
             if keys:
                 self.ms = 0.9 * self.ms + 0.1 * (time.perf_counter() - t0) * 1000
 
-    def render(self, picture, overlay, mask, night, hq):
+    def render(self, picture, overlay, mask, night, hq, clean=False):
         h0, w0 = picture.shape[:2]
         w = min(w0, self.HQ_MAX_W) if hq else min(w0, self.STD_W)
         h = round(h0 * w / w0)
@@ -86,14 +86,17 @@ class ViewRenderer(threading.Thread):
         if hide:
             img = osdclean.clean(img, hide, inplace=True)
         if night:
-            nv = self.night.get((night, hq))
+            nv = self.night.get((night, hq, clean))
             if nv is None:
                 # levels and hot pixels measured by the star check, if it has been run
                 p = self.dau.cam.get("night_view") or {}
                 nv = NightView(black_sigma=float(p.get("black_sigma_hq" if w > self.STD_W else "black_sigma_std", 2.5)),
                                hot=p.get("hot_pixels"))
-                self.night[(night, hq)] = nv
+                self.night[(night, hq, clean)] = nv
             img = nv.apply(img)
+        if clean:                                                 # the sky and nothing else
+            ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.q])
+            return jpg.tobytes() if ok else None
         # the overlay's dark top and bottom bars, then the overlay itself, scaled up from processing size
         bh = round(30 * h / overlay.shape[0])
         for y0, y1 in ((0, bh), (h - bh, h)):

@@ -96,6 +96,7 @@ class Mission:
         self.sky_cache = (0.0, [])
         self.overlay_cache = {}
         self.star_checks = {}
+        self.photos = {}            # camera id -> PhotoSession (the newest, running or finished)
         from .skyid import SkyID
         self.skyid = SkyID(self)        # catalogue stars on the video, matched to the dots in the picture
         self.save_config = None     # set by the app: writes the settings file (not in rehearsal)
@@ -159,6 +160,8 @@ class Mission:
             b.stop()
         for c in self.cal.values():
             c.cancel = True
+        for ph in self.photos.values():
+            ph.running = False
         for th in (self.adsb, self.rf, self.sensors, self.weather, self.satcat, self.skyid):
             th.running = False
         self.adsb.close()
@@ -799,6 +802,10 @@ class Mission:
             return self.focus(d, c)
         elif cmd == "star_check":
             return self.star_check(d)
+        elif cmd == "photo":
+            return self.photo(d, c)
+        elif cmd == "star_align":
+            return self.star_align(d)
         elif cmd == "identify_at":
             t = time.time()
             res = self.skyid.identify(d, float(c["x"]), float(c["y"]), t, self.overlay_objects(d, t))
@@ -869,6 +876,86 @@ class Mission:
             cur.revert_trial()
             del self.cal[d.id]
         return {"ok": True}
+
+    def photo(self, d, c):
+        """Star photography: start an exposure, a sky survey or an all-night program, or stop one."""
+        from .photo import PhotoSession
+        act = c.get("action", "start")
+        cur = self.photos.get(d.id)
+        busy = cur and cur.state not in ("done",)
+        if act == "stop":
+            if not busy:
+                return {"ok": False, "error": "no photography running"}
+            cur.running = False
+            return {"ok": True}
+        if busy:
+            return {"ok": False, "error": "photography is already running on this camera"}
+        if d.calibrating:
+            return {"ok": False, "error": "calibration or a star check is running"}
+        if not d.connected:
+            return {"ok": False, "error": "no video from this camera"}
+        if d.lock:
+            return {"ok": False, "error": "release the target first"}
+        mode = c.get("mode", "exposure")
+        if mode not in ("exposure", "survey", "program"):
+            return {"ok": False, "error": f"unknown photo mode {mode}"}
+        if d.pose.get("el", 0) < 5 and mode != "survey":
+            return {"ok": False, "error": "point the camera at the sky first"}
+        ph = PhotoSession(d, self, mode,
+                          duration_s=float(c.get("duration_s", 300 if mode == "exposure" else 0) or 0),
+                          survey_every_s=float(c.get("survey_every_min", 15)) * 60.0,
+                          trails=bool(c.get("trails", True)),
+                          events_priority=bool(c.get("events_priority", True)),
+                          until_dawn=bool(c.get("until_dawn", mode == "program")))
+        self.photos[d.id] = ph
+        ph.start()
+        return {"ok": True, "dir": ph.rel}
+
+    def star_align(self, d):
+        """Calibrate from the stars in view: north, level and this zoom's true field of view, from the sky fit."""
+        from .skyid import unapply_fix
+        f = getattr(d, "sky_fix", None)
+        if d.simulated:
+            return {"ok": False, "error": "the simulated camera is already aligned"}
+        if not f or time.time() - f["t"] > 20 or f["n"] < 10:
+            return {"ok": False, "error": "needs a recent sky fit with at least 10 stars - turn SKY on and keep the "
+                                          "camera still on a clear patch of sky for a few seconds"}
+        if d.pose.get("moving") or abs(d.pose["zoom"] - f["zoom"]) > 0.02 * f["zoom"]:
+            return {"ok": False, "error": "the camera moved since the fit - wait a few seconds and try again"}
+        pose, w, h = dict(d.pose), d.W, d.H
+        ux, uy = unapply_fix(f, pose, w, h, w / 2.0, h / 2.0)
+        az_t, el_t = geo.pixel_to_azel(ux, uy, w, h, pose["az"], pose["el"], pose["hfov"])
+        d_az, d_el = geo.wrap180(az_t - pose["az"]), el_t - pose["el"]
+        p = d.cam["ptz"]
+        ch = []
+
+        def setv(k, v):
+            ch.append(f"{k}: {p.get(k)} -> {v}")
+            p[k] = v
+        setv("north_offset_deg", round((p["north_offset_deg"] + d_az) % 360.0, 3))
+        setv("tilt_offset", round(p["tilt_offset"] + d_el, 3))
+        hf = round(f["hfov_true"], 3)
+        z = round(float(pose["zoom"]), 2)
+        tab = [list(r) for r in (p.get("zoom_table") or [])]
+        if abs(z - 1.0) < 0.05:
+            setv("hfov_wide_deg", hf)
+            if tab:
+                tab = [r for r in tab if abs(r[0] - 1.0) > 0.05] + [[1.0, hf]]
+        else:
+            if not tab:
+                tab = [[1.0, p["hfov_wide_deg"]]]
+            tab = [r for r in tab if abs(r[0] - z) > 0.03 * z] + [[z, hf]]
+        if tab:
+            setv("zoom_table", sorted(tab))
+        p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        d.sky_fix = None                               # the pointing it was measured against has changed
+        if self.save_config:
+            self.save_config()
+        roll = f.get("rot_deg", 0.0)
+        msg = (f"aligned to {f['n']} stars: north {d_az:+.2f} deg, level {d_el:+.2f} deg, field of view {hf:.2f} deg "
+               f"at {z:g}x" + (f"; the camera is rolled {roll:+.2f} deg (the sky labels allow for it)" if abs(roll) > 0.2 else ""))
+        self.say(d.name, msg)
+        return {"ok": True, "changes": ch, "message": msg}
 
     def focus(self, d, c):
         """Focus from the dashboard. action: auto (focus once), near / far (hold: send again every few tenths of
@@ -1032,6 +1119,7 @@ class Mission:
             "live": self.live, "rehearsal": self.rehearsal,
             "disk_free_gb": round(self.disk_free_gb, 1),
             "cal": {k: c.summary() for k, c in self.cal.items()},
+            "photo": {k: ph.summary() for k, ph in self.photos.items()},
             "reports": self.reports[-12:],
             "notify": {"enabled": self.notifier.enabled, "sent": self.notifier.sent, "error": self.notifier.error},
             "adsb_detail": self.adsb.detail,

@@ -24,10 +24,9 @@ async function api(cmd, body = {}) {
   return j;
 }
 /** Click-to-identify: what is at this point of the picture (the SKY overlay must be on). */
-async function identify(el, cam, x, y) {
+async function identify(box, cam, x, y) {
   const r = await api("identify_at", { cam, x, y });
   if (!r.ok) return;
-  const box = $(".video", el);
   let card = $(".idcard", box);
   if (!card) { card = document.createElement("div"); card.className = "idcard"; box.appendChild(card); }
   const m = r.matches || [], top = m[0];
@@ -225,6 +224,16 @@ function buildCams(daus) {
         <button class="btn" data-v="hq" title="Full resolution: the camera's own picture size instead of 1280×720 (more network and processing)">FULL RES</button>
         <button class="btn" data-v="fs" title="Fill the screen with this camera (Esc to leave)">⛶</button>
         <button class="btn" data-c="star_check" title="Are the dots stars or the sensor? Watches the sky, nudges the camera a little and watches again: stars move with the sky, hot pixels stay put, grain comes and goes. Then sets the night view so the grain stays dark and masks the hot pixels (about 20 s, standby only)">STAR CHECK</button>
+        <button class="btn" data-c="star_align" title="Calibrate from the stars in view: north, level and this zoom's true field of view, measured by matching 10+ stars (turn SKY on and hold still on clear sky first)">STAR ALIGN</button>
+        <button class="btn" data-sv title="Full-screen sky: the whole picture with nothing on it. Move the mouse for the controls: overlays, labels, night view, and the long exposures as they build up">SKY VIEW</button>
+        <span class="sep"></span>
+        <select class="btn" data-phdur title="How long the exposure runs">
+          <option value="60">1 min</option><option value="300" selected>5 min</option><option value="900">15 min</option>
+          <option value="1800">30 min</option><option value="3600">60 min</option></select>
+        <button class="btn" data-ph="exposure" title="Long exposure of what the camera sees now: frames stacked and lined up on the stars as the sky turns">EXPOSE</button>
+        <button class="btn" data-ph="survey" title="Photograph the whole sky above 15 deg in tiles and join them into one all-sky picture (about 2-3 min; the camera moves)">SURVEY</button>
+        <button class="btn" data-ph="program" title="All night on this section, with a whole-sky survey every 15 minutes, until dawn. A target the detector locks onto takes priority; the photos resume after">ALL NIGHT</button>
+        <button class="btn warn" data-ph="stop" title="Stop the photography (what is stacked so far is saved)">STOP PHOTO</button>
         <span class="sep"></span>
         <button class="btn warn" data-c="release" title="Drop the current target">RELEASE</button>
         ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>`}
@@ -293,7 +302,7 @@ function buildCams(daus) {
     img.onclick = ev => {
       const n = live(), g = geom();
       const x = (ev.clientX - g.r.left - g.ox) / g.s, y = (ev.clientY - g.r.top - g.oy) / g.s;
-      if (!n.manual && (n.sky || n.sky_all || n.sky_const) && !ev.shiftKey) return identify(el, d.id, x, y);   // sky labels on: click names, Shift+click designates
+      if (!n.manual && (n.sky || n.sky_all || n.sky_const) && !ev.shiftKey) return identify($(".video", el), d.id, x, y);   // sky labels on: click names, Shift+click designates
       if (!n.manual) return api("lock_at", { cam: d.id, x, y });
       if (dragged) { dragged = false; return; }
       const dpp = n.pose.hfov / g.W, c = Math.max(0.17, Math.cos(n.pose.el * Math.PI / 180));
@@ -302,10 +311,13 @@ function buildCams(daus) {
     $$("[data-c]", el).forEach(b => b.onclick = () => {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
+      if (c === "star_align") return api(c, { cam: d.id }).then(r => r.ok && toast(r.message));
       if (c === "star_check") return api(c, { cam: d.id }).then(r => r.ok && toast("Star check: the camera nudges and comes back (~20 s). The result goes to the log."));
       if (["arm", "follow", "auto_zoom", "debug", "manual", "sky", "sky_all", "sky_const"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
     });
+    $("[data-sv]", el).onclick = () => openSkyView(d.id);
+    $$("[data-ph]", el).forEach(b => b.onclick = () => photoCmd(d.id, b.dataset.ph, +$("[data-phdur]", el).value));
     const hold = (btn, payload) => {
       let h = null;
       const go = () => api("jog", { cam: d.id, hold: 0.35, ...payload });
@@ -354,7 +366,10 @@ function updateCams() {
     f("det").title = `candidates / confirmed · noise σ ${d.noise_sigma} · threshold ${d.threshold}`;
     const set = (c, on) => $(`[data-c="${c}"]`, el).classList.toggle("on", on);
     set("manual", d.manual); el.classList.toggle("manual", !!d.manual);
-    f("hint").textContent = d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
+    const ph = (S.photo || {})[d.id], phOn = ph && ph.state !== "done";
+    f("hint").textContent = phOn ? `PHOTO · ${photoLine(ph)}` :
+      d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
+    $$("[data-ph]", el).forEach(b => b.disabled = b.dataset.ph === "stop" ? !phOn : !!phOn);
     set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug); set("sky", !!d.sky); set("sky_all", !!d.sky_all); set("sky_const", !!d.sky_const);
     const fl = $('[data-fo="lock"]', el);
     if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
@@ -998,10 +1013,132 @@ function confirmEnd() {
   modal(true);
 }
 
+// ---------------------------------------------------------------- star photography and the sky view
+function photoLine(ph) {
+  const st = ph.stats || {}, parts = [ph.state.toUpperCase()];
+  if (st.exposure_s) parts.push(`${fx(st.exposure_s / 60, 1)} min stacked`);
+  if (st.subs) parts.push(`${st.subs} subs`);
+  if (st.stars != null) parts.push(`${st.stars} stars`);
+  if (st.surveys) parts.push(`${st.surveys} surveys`);
+  if (ph.msg && ph.state !== "stacking") parts.push(ph.msg);
+  return parts.join(" · ");
+}
+async function photoCmd(cam, mode, dur) {
+  if (mode === "stop") return api("photo", { cam, action: "stop" }).then(r => r.ok && toast("Stopping: what has been stacked is being saved."));
+  if (mode === "program" && !confirm("Run the all-night program on this section until dawn? A sky survey every 15 minutes moves the camera. Detection keeps running, and a locked target pauses the photos.")) return;
+  if (mode === "survey" && !confirm("Survey the whole sky? The camera tours about 19 positions (2-3 minutes) and comes back.")) return;
+  const r = await api("photo", { cam, action: "start", mode, duration_s: mode === "exposure" ? dur : 0 });
+  if (r.ok) toast(`Photography started -> data/${r.dir}`);
+}
+const SV = { cam: null, src: "live", overlay: false, hideT: null, shown: {} };
+function svUrl() {
+  const p = viewPref(SV.cam);
+  return streamUrl(SV.cam, 20) + (p.night ? "&night=1" : "") + (p.hq ? "&hq=1" : "") + (SV.overlay ? "" : "&clean=1");
+}
+function openSkyView(cam) {
+  SV.cam = cam; SV.src = "live"; SV.shown = {};
+  let box = $("#skyview");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "skyview";
+    box.innerHTML = `<img alt=""><div class="svinfo"></div>
+      <div class="svbar">
+        <span class="svname"></span>
+        <span class="grp"><button class="btn" data-svs="live">LIVE</button><button class="btn" data-svs="section">LONG EXPOSURE</button><button class="btn" data-svs="survey">ALL-SKY</button></span>
+        <span class="grp"><button class="btn" data-svo title="Everything the engine draws: tracking, labels, the ruler">OVERLAY</button>
+          <button class="btn" data-svc="sky">SKY</button><button class="btn" data-svc="sky_const">CONST</button><button class="btn" data-svc="sky_all">ALL STARS</button></span>
+        <span class="grp"><button class="btn" data-svv="night">NIGHT</button><button class="btn" data-svv="hq">FULL RES</button></span>
+        <span class="grp"><select class="btn" data-svdur><option value="60">1 min</option><option value="300" selected>5 min</option><option value="900">15 min</option><option value="1800">30 min</option><option value="3600">60 min</option></select>
+          <button class="btn" data-svp="exposure">EXPOSE</button><button class="btn" data-svp="survey">SURVEY</button><button class="btn" data-svp="program">ALL NIGHT</button><button class="btn warn" data-svp="stop">STOP</button></span>
+        <span class="svstat"></span>
+        <button class="btn" data-svx title="Leave (Esc)">✕</button>
+      </div>`;
+    document.body.appendChild(box);
+    const wake = () => {
+      box.classList.add("awake");
+      clearTimeout(SV.hideT);
+      SV.hideT = setTimeout(() => { if (!SV.overBar) box.classList.remove("awake"); }, 2500);
+    };
+    $(".svbar", box).onmouseenter = () => { SV.overBar = true; };
+    $(".svbar", box).onmouseleave = () => { SV.overBar = false; };
+    box.addEventListener("mousemove", wake);
+    box.addEventListener("touchstart", wake, { passive: true });
+    $$("[data-svs]", box).forEach(b => b.onclick = () => { SV.src = b.dataset.svs; SV.shown = {}; svPicture(true); });
+    $("[data-svo]", box).onclick = () => { SV.overlay = !SV.overlay; svPicture(true); };
+    $$("[data-svc]", box).forEach(b => b.onclick = () => api(b.dataset.svc, { cam: SV.cam, value: !b.classList.contains("on") }));
+    $$("[data-svv]", box).forEach(b => b.onclick = () => {
+      viewPref(SV.cam)[b.dataset.svv] = !viewPref(SV.cam)[b.dataset.svv];
+      localStorage.setItem("ufodapView", JSON.stringify(VIEWPREF)); svPicture(true);
+    });
+    $$("[data-svp]", box).forEach(b => b.onclick = () => photoCmd(SV.cam, b.dataset.svp, +$("[data-svdur]", box).value));
+    $("[data-svx]", box).onclick = closeSkyView;
+    $("img", box).onclick = ev => {                    // click a star to name it (live picture, sky labels on)
+      const d = S.daus.find(x => x.id === SV.cam);
+      if (SV.src !== "live" || !d || !(d.sky || d.sky_all || d.sky_const)) return;
+      const img = ev.currentTarget, r = img.getBoundingClientRect(), [W, H] = d.proc_res;
+      const sc = Math.min(r.width / W, r.height / H), ox = (r.width - W * sc) / 2, oy = (r.height - H * sc) / 2;
+      identify(box, SV.cam, (ev.clientX - r.left - ox) / sc, (ev.clientY - r.top - oy) / sc);
+    };
+    document.addEventListener("keydown", e => { if (e.key === "Escape" && box.style.display === "block") closeSkyView(); });
+    document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && box.style.display === "block") closeSkyView(); });
+  }
+  box.style.display = "block";
+  box.classList.add("awake");
+  clearTimeout(SV.hideT); SV.hideT = setTimeout(() => box.classList.remove("awake"), 3000);
+  box.requestFullscreen?.().catch(() => {});
+  svPicture(true);
+  updateSkyView();
+}
+function closeSkyView() {
+  const box = $("#skyview"); if (!box) return;
+  box.style.display = "none";
+  $("img", box).src = "";
+  SV.cam = null;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+function svPicture(force) {
+  const box = $("#skyview"); if (!box || !SV.cam) return;
+  const img = $("img", box), ph = (S && S.photo || {})[SV.cam];
+  if (SV.src === "live") {
+    const u = svUrl();
+    if (force || img.dataset.u !== u) { img.dataset.u = u; img.src = u; }
+    return;
+  }
+  const l = ph && ph.latest && ph.latest[SV.src];
+  if (!l) { if (force) { img.removeAttribute("src"); img.dataset.u = ""; } return; }
+  if (force || SV.shown[SV.src] !== l.t) {           // a new stack or survey has been saved: show it
+    SV.shown[SV.src] = l.t;
+    const pre = new Image();                         // swap only when loaded, so it never flashes
+    pre.onload = () => { img.src = pre.src; img.dataset.u = ""; };
+    pre.src = l.url + "?t=" + l.t;
+  }
+}
+function updateSkyView() {
+  const box = $("#skyview");
+  if (!box || !SV.cam || box.style.display !== "block") return;
+  const d = S.daus.find(x => x.id === SV.cam); if (!d) return;
+  const ph = (S.photo || {})[SV.cam], on = ph && ph.state !== "done";
+  $(".svname", box).textContent = `${d.name} · AZ ${fx(d.pose.az, 1)}° EL ${fx(d.pose.el, 1)}° · FOV ${fx(d.pose.hfov, 1)}°`;
+  $$("[data-svs]", box).forEach(b => {
+    b.classList.toggle("on", b.dataset.svs === SV.src);
+    if (b.dataset.svs !== "live") b.disabled = !(ph && ph.latest && ph.latest[b.dataset.svs]);
+  });
+  $("[data-svo]", box).classList.toggle("on", SV.overlay);
+  $$("[data-svc]", box).forEach(b => b.classList.toggle("on", !!d[b.dataset.svc]));
+  $$("[data-svv]", box).forEach(b => b.classList.toggle("on", !!viewPref(SV.cam)[b.dataset.svv]));
+  $$("[data-svp]", box).forEach(b => b.disabled = b.dataset.svp === "stop" ? !on : !!on);
+  $(".svstat", box).textContent = ph ? photoLine(ph) : "";
+  const info = $(".svinfo", box);
+  info.textContent = SV.src === "section" && ph ? `LONG EXPOSURE · ${fx((ph.stats.exposure_s || 0) / 60, 1)} min · ${ph.stats.subs} subs · updates every minute`
+    : SV.src === "survey" && ph ? `ALL-SKY SURVEY · ${ph.stats.surveys} so far · north up, east left` : "";
+  svPicture(false);
+}
+
 // ---------------------------------------------------------------- main loop
 function render() {
   if (!S) return;
   renderHeader();
+  updateSkyView();
   if (view === "ops") { updateCams(); renderTargets(); renderTri(); renderLog(); drawSpectrum($("#rfMini"), S.rf, true); renderSky($("#skyOps"), true); }
   if (view === "sensors") { renderSensors(); drawSpectrum($("#rfSpec"), S.rf, false); renderSky($("#sky"), false); }
   if (view === "events") renderEvents();

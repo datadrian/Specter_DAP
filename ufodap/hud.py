@@ -5,6 +5,7 @@ import cv2
 import numpy as np
 
 from . import astro, geo
+from .skyid import apply_fix
 from .recorder import utc_iso
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -90,7 +91,6 @@ def sky(img, pose, objects, stars=None, fix=None, label_all=False, figures=None)
     h, w = img.shape[:2]
     hfov = pose["hfov"]
     fp = geo.focal_px(w, hfov)
-    sx, sy = (fix["dx_deg"] * w / hfov, fix["dy_deg"] * w / hfov) if fix else (0.0, 0.0)
     if figures:
         segs, names = figures
         for x1, y1, x2, y2 in segs:
@@ -126,10 +126,13 @@ def sky(img, pose, objects, stars=None, fix=None, label_all=False, figures=None)
     for o in objects:
         if o["kind"] == "star" and stars is not None:
             continue
+        if o["kind"] == "sat" and not o.get("sunlit", True):
+            continue                                        # in Earth's shadow: nothing to see (identify still names it)
         p = geo.azel_to_pixel(o["az"], o["el"], w, h, pose["az"], pose["el"], hfov)
         if p is None:
             continue
-        p = (p[0] + sx, p[1] + sy)
+        if fix:
+            p = apply_fix(fix, pose, w, h, p[0], p[1])
         if not (0 <= p[0] < w and 36 <= p[1] < h - 36):
             continue
         x, y = int(p[0]), int(p[1])
@@ -151,7 +154,8 @@ def sky(img, pose, objects, stars=None, fix=None, label_all=False, figures=None)
             cv2.polylines(img, [pts], True, col, 1, cv2.LINE_AA)
             text(img, o["name"] + ("" if o.get("sunlit", True) else " (shadow)"), (x + 12, y - 8), 0.34, col)
     if fix:
-        text(img, f"SKY FIT {fix['n']} stars  {fix['offset_deg']:.2f} deg", (10, h - 44), 0.38, SKYBLUE)
+        text(img, f"SKY FIT {fix['n']} stars  off {fix['offset_deg']:.2f} deg  roll {fix.get('rot_deg', 0):+.2f}  "
+                  f"FOV {fix.get('hfov_true', hfov):.1f}", (10, h - 44), 0.38, SKYBLUE)
 
 
 def highlight(img, pose, hl, fix=None):
@@ -161,7 +165,7 @@ def highlight(img, pose, hl, fix=None):
     if p is None:
         return
     if fix:
-        p = (p[0] + fix["dx_deg"] * w / pose["hfov"], p[1] + fix["dy_deg"] * w / pose["hfov"])
+        p = apply_fix(fix, pose, w, h, p[0], p[1])
     if not (0 <= p[0] < w and 0 <= p[1] < h):
         return
     x, y = int(p[0]), int(p[1])

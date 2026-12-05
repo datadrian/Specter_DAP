@@ -52,12 +52,30 @@ an update never overwrites them.
 
 | | |
 |---|---|
-| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera, autofocus and manual focus), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. Per camera: **NIGHT** (black sky, distinct stars; display only), **FULL RES** (the camera's own resolution, up to 4K), **SKY** (labels stars from the 9,096-star Yale Bright Star Catalogue, planets, the Moon and satellites on the video; the labels are matched to the dots really in the picture, which corrects the head's pointing error; with SKY on, click a dot to identify it, Shift+click to designate a target), **CONST** (constellation lines and names), **ALL STARS** (names every catalogued star in view, not just the named and brightest), **STAR CHECK** (nudges the camera to tell stars from hot pixels and grain, then sets the night view's black point so at least 4 in 5 dots shown are stars, and masks the hot pixels) and fullscreen. |
+| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera, autofocus and manual focus), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. Per camera: **NIGHT** (black sky, distinct stars; display only), **FULL RES** (the camera's own resolution, up to 4K), **SKY** (labels stars from the 9,096-star Yale Bright Star Catalogue, planets, the Moon and satellites on the video; the labels are matched to the dots really in the picture, which corrects the head's pointing error; with SKY on, click a dot to identify it, Shift+click to designate a target), **CONST** (constellation lines and names), **ALL STARS** (names every catalogued star in view, not just the named and brightest), **STAR ALIGN** (calibrates north, level and the true field of view from 10 or more matched stars), **SKY VIEW** (the whole picture full screen with nothing drawn on it; move the mouse for a bar with the overlays, labels, night view, the photo controls, and the long exposure or all-sky picture, which update as they are made), **EXPOSE / SURVEY / ALL NIGHT** (star photography, below), **STAR CHECK** (nudges the camera to tell stars from hot pixels and grain, then sets the night view's black point so at least 4 in 5 dots shown are stars, and masks the hot pixels) and fullscreen. |
 | **SENSORS** | RF spectrum with a waterfall kept by the engine (it fills in even with no page open, and survives restarts), sky dome (sun, moon, named stars and planets, satellites, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
 | **EVENTS** | Recorded events: playback of the annotated, path and raw videos, targets, triangulation, files. Data-submission packager. |
 | **SETUP** | Cameras and sites, live tuning of detection, tracking, follow, recording and sensor triggers, and the simulation director. |
 
 Shortcuts: `R` toggles manual recording, `M` adds a note to the log.
+
+## Star photography
+
+The camera's shutter stops at a fraction of a second, so a long exposure is made by stacking: frames are
+summed into short subs (as long as the sky takes to drift half a pixel), each sub is matched to the stars and
+warped onto the first as the sky turns, and the subs are averaged. A session starts with seven small nudges
+(dithering) to measure the sensor's own pattern of hot pixels, bands and marks, which is taken out of every sub,
+and the pattern keeps being refined from the subs as the sky drifts.
+
+| | |
+|---|---|
+| **EXPOSE** | the section in view for 1-60 minutes |
+| **SURVEY** | the whole sky above 15° in ~21 overlapping tiles (2-3 minutes), joined into one all-sky picture |
+| **ALL NIGHT** | stays on the section (re-aiming as it moves west), a survey every 15 minutes, until dawn; then compiles the deep stack, a star-trail picture and timelapses of the section and the surveys |
+
+A target the detector locks onto takes priority: the photos pause and resume once the event is over.
+Results go to `data/photos/<date>/<time>_<mode>/`: `deep.png` (16-bit), `deep.jpg`, `trails.jpg`,
+`section/` (one picture a minute), `survey/<time>/allsky.jpg` and its tiles, the timelapses, and `photo.json`.
 
 ## How it works
 

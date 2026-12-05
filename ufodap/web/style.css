@@ -425,3 +425,20 @@ a.gobtn { text-decoration: none; display: inline-flex; align-items: center; }
 .cam .video .idcard .alt { margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12); font-size: 10px; }
 .cam .video .idcard .foot { margin-top: 5px; font-size: 10px; }
 .cam .video .idcard .x { position: absolute; right: 6px; top: 2px; cursor: pointer; font-size: 14px; }
+#skyview { position: fixed; inset: 0; background: #000; z-index: 200; display: none; cursor: none; }
+#skyview.awake { cursor: crosshair; }
+#skyview > img { width: 100%; height: 100%; object-fit: contain; display: block; }
+#skyview .svbar { position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+  padding: 10px 14px; background: linear-gradient(transparent, rgba(0, 0, 0, .85) 35%); opacity: 0; transition: opacity .4s; cursor: default; }
+#skyview.awake .svbar { opacity: 1; }
+#skyview .svbar .grp { display: flex; gap: 4px; }
+#skyview .svname, #skyview .svstat { font: 11px var(--mono); color: rgba(255, 255, 255, .7); }
+#skyview .svstat { flex: 1; text-align: right; }
+#skyview .svinfo { position: absolute; left: 14px; top: 10px; font: 11px var(--mono); color: rgba(255, 255, 255, .55); opacity: 0; transition: opacity .4s; }
+#skyview.awake .svinfo { opacity: 1; }
+#skyview .idcard { position: absolute; left: 14px; bottom: 70px; max-width: 420px; background: rgba(6, 14, 22, .9); border: 1px solid var(--cyan);
+  padding: 7px 22px 7px 10px; border-radius: 3px; font: 11px/1.45 var(--mono); display: none; z-index: 5; cursor: default; }
+#skyview .idcard .dim { color: rgba(255,255,255,.55); }
+#skyview .idcard .alt { margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12); font-size: 10px; }
+#skyview .idcard .foot { margin-top: 5px; font-size: 10px; }
+#skyview .idcard .x { position: absolute; right: 6px; top: 2px; cursor: pointer; font-size: 14px; }

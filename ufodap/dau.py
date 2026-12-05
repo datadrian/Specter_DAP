@@ -36,6 +36,8 @@ class DAU(threading.Thread):
         self.sky_all = False             # label every catalogue star in view, not just named and bright ones
         self.sky_const = False           # constellation stick figures and names
         self.tap = None                  # a star check collecting frames
+        self.taps = []                   # other consumers of full frames (star photography)
+        self.photo = None                # a photography session holding the camera
         self.lock = None
         self.pending_lock = None
         self.no_autolock_until = 0.0
@@ -136,6 +138,8 @@ class DAU(threading.Thread):
                 tap = self.tap
                 if tap:                                # the star check collects full frames with their pose
                     tap(ts, full if full is not None else proc, self.pose)
+                for t_ in list(self.taps):             # star photography
+                    t_(ts, full if full is not None else proc, self.pose)
             except Exception:
                 log.exception("%s: processing error", self.id)
             self.proc_ms = 0.9 * self.proc_ms + 0.1 * (time.perf_counter() - t0) * 1000
@@ -185,7 +189,7 @@ class DAU(threading.Thread):
         lk = self.lock
         if lk:
             self._update_lock(lk, ts, gray, pose)
-        elif self.follow and not self.manual and not self.went_home and not self.calibrating                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
+        elif self.follow and not self.manual and not self.went_home and not self.calibrating and not self.photo                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
             self.ptz.go_home()
             self.went_home = True
 
