@@ -31,11 +31,20 @@ class NightView:
         # percentile is 0.674 deviations of the noise
         noise = float(np.percentile(s, 75)) / 0.674 + 0.6
         white = float(np.percentile(s, 99.97))
-        a = 0.3 if self.noise is not None else 1.0
-        self.noise = noise if self.noise is None else (1 - a) * self.noise + a * noise
-        self.white = white if self.white is None else (1 - a) * self.white + a * white
+        if self.noise is None:
+            self.noise, self.white = noise, white
+        else:
+            # The black point follows rising grain at once (the camera gaining up while it moves or zooms),
+            # so the extra noise stays black.
+            a = 0.6 if noise > self.noise else 0.2
+            self.noise = (1 - a) * self.noise + a * noise
+            # The white point falls only slowly: while the camera slews the stars smear and dim, and
+            # chasing that would stretch the picture until the grain itself looked like stars.
+            a = 0.3 if white > self.white else 0.03
+            self.white = (1 - a) * self.white + a * white
         lo = self.black_sigma * self.noise
-        hi = max(lo + 12.0, self.white)
+        # Never stretch so far that a few deviations of grain reach full white.
+        hi = max(lo + 12.0, lo + 6.0 * self.noise, self.white)
         x = np.arange(256, dtype=np.float32)
         t = np.clip((x - lo) / (hi - lo), 0, 1)
         self.lut = (t ** self.gamma * 255).astype(np.uint8)

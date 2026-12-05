@@ -32,6 +32,7 @@ class DAU(threading.Thread):
         self.follow = True
         self.auto_zoom = cfg["follow"].get("auto_zoom", True)
         self.debug_view = False
+        self.sky_overlay = False         # label planets, stars, Moon and satellites on the video
         self.lock = None
         self.pending_lock = None
         self.no_autolock_until = 0.0
@@ -232,8 +233,9 @@ class DAU(threading.Thread):
                 pred = p
         px, py = pred or lk.predict(ts)
         size = max(lk.w, lk.h)
-        roi = self.tc["lock_roi_px"] + size * 2 + min(lk.misses, 10) * 8
+        roi = self.tc["lock_roi_px"] + size * 2 + min(lk.misses, 4) * 6
         dets = self.det.detect_local(gray, px, py, roi, obj_size=size)
+        dets = self._drop_fixed_sky(lk, dets, ts, pose)
         found = lk.update(dets, ts, max(25.0, size * 2), pred)
         if found:
             az, el = geo.pixel_to_azel(lk.x, lk.y, W, H, pose["az"], pose["el"], hfov)
@@ -260,6 +262,46 @@ class DAU(threading.Thread):
                           round((lk.el - pose["el"]) / hfov, 4))
         if self.follow and not self.calibrating and lk.misses < 15 and len(lk.azel) >= 2:
             self._follow(lk, pose)
+
+    def _drop_fixed_sky(self, lk, dets, ts, pose):
+        """Remove detections that sit still on the sky (stars, planets) while the locked target moves.
+
+        As the head follows the target, the stars behind it sweep through the search region. Each one
+        is a clean point, and the lock could step onto one and then hold it, steering the camera at a
+        star. Anything found again at the same az/el as 0.4 s or more ago, while the target itself has
+        moved well clear of that spot, is the sky and not the target."""
+        W, H, hfov = self.W, self.H, pose["hfov"]
+        pts = []
+        for d in dets:
+            a = geo.pixel_to_azel(d.cx, d.cy, W, H, pose["az"], pose["el"], hfov)
+            pts.append(a)
+        lk.sky_hist.append((ts, [p for p in pts if p]))
+        if len(lk.azel) < 2 or not dets:
+            return dets
+        tol = max(0.01, 3.0 * hfov / W)          # ~3 px
+        moved_min = 8.0 * hfov / W                # the target must have moved ~8 px on the sky
+        old = np.array([(t, a, e) for t, ps in lk.sky_hist if 0.4 <= ts - t <= 3.0 for a, e in ps])
+        if not len(old):
+            return dets
+        hist = np.array([(t, a, e) for t, a, e in lk.azel if ts - t <= 3.5])
+        if not len(hist):
+            return dets
+        out = []
+        for d, p in zip(dets, pts):
+            if p:
+                cosel = math.cos(math.radians(p[1]))
+                near = ((np.abs(old[:, 2] - p[1]) <= tol) &
+                        (np.abs((old[:, 1] - p[0] + 180.0) % 360.0 - 180.0) * cosel <= tol))
+                if near.any():
+                    # Where was the target at those moments? If it was here too, this is the target
+                    # itself standing still, not the sky.
+                    i = np.abs(hist[:, 0][None, :] - old[near, 0][:, None]).argmin(axis=1)
+                    th = hist[i]
+                    if (np.hypot(((th[:, 1] - p[0] + 180.0) % 360.0 - 180.0) * cosel, th[:, 2] - p[1])
+                            > moved_min).any():
+                        continue
+            out.append(d)
+        return out
 
     def _pick_candidate(self, ts):
         """Best confirmed candidate, skipping aircraft already identified and released."""
@@ -355,7 +397,7 @@ class DAU(threading.Thread):
             "calibrating": self.calibrating, "calibrated": self.cam["ptz"].get("calibrated_utc"),
             "track_err": self.track_err if lk else None,
             "manual": self.manual, "max_zoom": float(self.cam["ptz"].get("max_zoom", 25.0)),
-            "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view,
+            "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view, "sky": self.sky_overlay,
             "focus_locked": getattr(self, "focus_locked", None),
             "mode": self.mode_label(),
             "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),

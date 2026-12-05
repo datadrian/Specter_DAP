@@ -176,6 +176,15 @@ class TargetLock:
         self.match = None
         self.identified_since = None
         self.peak_contrast = 0.0
+        self.ref_contrast = 0.0    # running level of the contrast this target has been found at
+        self.sky_hist = deque(maxlen=90)   # (t, [(az, el), ...]) of everything seen near the lock
+
+    def min_contrast(self):
+        """Weakest detection still taken as this target. Once the lock has a history, a speck of grain
+        that only just clears the noise threshold is not mistaken for a target that was well above it."""
+        if self.hits < 10:
+            return 0.0
+        return max(1.2, 0.45 * self.ref_contrast)
 
     def predict(self, t):
         dt = t - self.t
@@ -185,10 +194,15 @@ class TargetLock:
         # pred: pixel position predicted from the az/el track and the current head
         # pose, which removes the camera's own motion from the prediction.
         px, py = pred if pred is not None else self.predict(t)
-        gate = base_gate * (1 + 0.5 * min(self.misses, 6))
+        # The gate widens a little while the target is missing, but not so far that it takes in a
+        # field of grain: a lock that has lost its target should coast and be lost, not wander.
+        gate = base_gate * (1 + 0.25 * min(self.misses, 4))
+        floor = self.min_contrast()
         best, best_score = None, 1e9
         for d in dets:
             if self.polarity and d.polarity != self.polarity and self.hits > 10:
+                continue
+            if d.contrast < floor:
                 continue
             dist = math.hypot(d.cx - px, d.cy - py)
             if dist > gate:
@@ -212,6 +226,8 @@ class TargetLock:
             if not self.polarity or self.hits < 10:
                 self.polarity = best.polarity
             self.peak_contrast = max(self.peak_contrast, best.contrast)
+            c = min(best.contrast, 20.0)
+            self.ref_contrast = c if self.hits < 3 else 0.9 * self.ref_contrast + 0.1 * c
             self.misses = 0
             self.hits += 1
         self.t = t

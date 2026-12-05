@@ -195,6 +195,7 @@ function buildCams(daus) {
         <button class="btn" data-c="follow" title="Move the camera to keep the target centred">FOLLOW</button>
         <button class="btn" data-c="auto_zoom" title="Zoom in on a held target">AUTO-ZOOM</button>
         <button class="btn" data-c="debug" title="Show the detector's difference image">DIFF</button>
+        <button class="btn" data-c="sky" title="Label planets, bright stars, the Moon and satellites on the picture (positions from the catalogue and this camera's pointing)">SKY</button>
         <span class="sep"></span>
         <button class="btn" data-v="night" title="Night view: black sky, stars and anything moving stand out (your screen only: detection and recordings use the normal picture)">NIGHT</button>
         <button class="btn" data-v="hq" title="Full resolution: the camera's own picture size instead of 1280×720 (more network and processing)">FULL RES</button>
@@ -275,7 +276,7 @@ function buildCams(daus) {
     $$("[data-c]", el).forEach(b => b.onclick = () => {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
-      if (["arm", "follow", "auto_zoom", "debug", "manual"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
+      if (["arm", "follow", "auto_zoom", "debug", "manual", "sky"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
     });
     const hold = (btn, payload) => {
@@ -327,7 +328,7 @@ function updateCams() {
     const set = (c, on) => $(`[data-c="${c}"]`, el).classList.toggle("on", on);
     set("manual", d.manual); el.classList.toggle("manual", !!d.manual);
     f("hint").textContent = d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
-    set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug);
+    set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug); set("sky", !!d.sky);
     const fl = $('[data-fo="lock"]', el);
     if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
     $('[data-c="release"]', el).disabled = !d.lock;

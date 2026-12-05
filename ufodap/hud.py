@@ -77,10 +77,50 @@ def reticle(img, color=CYAN):
     cv2.circle(img, (cx, cy), 2, color, -1, cv2.LINE_AA)
 
 
+SKYBLUE = (255, 205, 150)
+PLANET = (120, 215, 255)
+SAT = (255, 160, 200)
+
+
+def sky(img, pose, objects):
+    """Label the catalogued sky in the picture: planets, bright stars, Moon, Sun and satellites.
+    Markers sit around the object, never on it, so the object itself stays visible."""
+    h, w = img.shape[:2]
+    hfov = pose["hfov"]
+    fp = geo.focal_px(w, hfov)
+    for o in objects:
+        p = geo.azel_to_pixel(o["az"], o["el"], w, h, pose["az"], pose["el"], hfov)
+        if p is None or not (0 <= p[0] < w and 36 <= p[1] < h - 36):
+            continue
+        x, y = int(p[0]), int(p[1])
+        k = o["kind"]
+        if k in ("moon", "sun"):
+            r = max(12, int(fp * math.radians(0.27)) + 6)      # the disc is ~0.53 deg across
+            cv2.circle(img, (x, y), r, PLANET, 1, cv2.LINE_AA)
+            text(img, o["name"].upper(), (x + int(r * 0.75) + 4, y - int(r * 0.75)), 0.42, PLANET)
+        elif k == "planet":
+            cv2.circle(img, (x, y), 11, PLANET, 1, cv2.LINE_AA)
+            text(img, o["name"].upper(), (x + 13, y - 9), 0.42, PLANET)
+        elif k == "star":
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                cv2.line(img, (x + dx * 7, y + dy * 7), (x + dx * 12, y + dy * 12), SKYBLUE, 1, cv2.LINE_AA)
+            text(img, o["name"], (x + 11, y - 9), 0.36, SKYBLUE)
+        elif k == "sat":
+            col = SAT if o.get("sunlit", True) else DIM
+            pts = np.array([[x, y - 10], [x + 10, y], [x, y + 10], [x - 10, y]])
+            cv2.polylines(img, [pts], True, col, 1, cv2.LINE_AA)
+            text(img, o["name"] + ("" if o.get("sunlit", True) else " (shadow)"), (x + 12, y - 8), 0.34, col)
+
+
 def draw(img, dau, pose, ts, tracks, lock, aircraft, recording, mission_state):
     h, w = img.shape[:2]
     hfov = pose["hfov"]
     vfov = math.degrees(2 * math.atan(math.tan(math.radians(hfov) / 2) * h / w))
+    if getattr(dau, "sky_overlay", False):
+        try:
+            sky(img, pose, dau.mission.overlay_objects(dau, ts))
+        except Exception:
+            pass   # a catalogue problem must never stop the video
     # Candidate tracks
     for tr in tracks:
         if lock and lock.source == "auto" and tr.misses == 0 and math.hypot(tr.x - lock.x, tr.y - lock.y) < 6:

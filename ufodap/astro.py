@@ -330,8 +330,17 @@ class SatCatalog(threading.Thread):
                 az, el, rng = teme_to_azel(np.where(ok[:, None], r, 1e7), t, *self.site)
                 lit = sunlit(r, t)
                 idx = np.nonzero(ok & (el > float(self.c.get("min_el", 8))))[0]
-                vis = [{"name": self.names[i], "az": round(float(az[i]), 2), "el": round(float(el[i]), 2),
-                        "range_km": round(float(rng[i])), "sunlit": bool(lit[i])} for i in idx]
+                # Rates from the previous pass let the video overlay place a satellite at frame time.
+                prev = {s["name"]: s for s in self.visible}
+                vis = []
+                for i in idx:
+                    s = {"name": self.names[i], "az": round(float(az[i]), 3), "el": round(float(el[i]), 3),
+                         "range_km": round(float(rng[i])), "sunlit": bool(lit[i]), "t": t, "daz": 0.0, "del": 0.0}
+                    p = prev.get(s["name"])
+                    if p and 0 < t - p["t"] < 5:
+                        s["daz"] = round(((s["az"] - p["az"] + 180) % 360 - 180) / (t - p["t"]), 4)
+                        s["del"] = round((s["el"] - p["el"]) / (t - p["t"]), 4)
+                    vis.append(s)
                 vis.sort(key=lambda s: -s["el"])
                 with self.lock:
                     self.visible, self.t = vis, t

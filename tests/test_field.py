@@ -685,6 +685,108 @@ class DashboardFocus(unittest.TestCase):
             dahua.Dahua.for_camera = real
 
 
+class LockHolding(unittest.TestCase):
+    """While following, the lock keeps its own target: not grain, and not a star sweeping past."""
+
+    def test_grain_does_not_keep_a_lock_alive(self):
+        from ufodap.detect import Det
+        from ufodap.track import TargetLock
+        lk = TargetLock(640, 360, 0.0, 6, 6)
+        t = 0.0
+        for i in range(20):                                  # a clear target, well above the noise
+            t += 1 / 30
+            self.assertTrue(lk.update([Det(640 + i * 0.5, 360, 637, 357, 6, 6, 30, 5.0, 1)], t, 25.0))
+        found = 0
+        for i in range(50):                                  # the target fades; only grain specks are left
+            t += 1 / 30
+            px, py = lk.predict(t)
+            found += lk.update([Det(px + 6, py - 4, int(px), int(py), 3, 3, 9, 1.05, 1)], t, 25.0)
+        self.assertEqual(found, 0)
+        self.assertGreater(lk.misses, 45)                    # so the lock is lost instead of wandering
+        lk2 = TargetLock(640, 360, 0.0, 6, 6)
+        for i in range(40):                                  # a target that dims but stays real is kept
+            c = 5.0 if i < 20 else 3.0
+            self.assertTrue(lk2.update([Det(640, 360, 637, 357, 6, 6, 30, c, 1)], i / 30, 25.0))
+
+    def test_a_star_sweeping_past_does_not_steal_the_lock(self):
+        from ufodap.dau import DAU
+        from ufodap.detect import Det
+        from ufodap.track import TargetLock
+
+        class S:
+            W, H = 1280, 720
+        pose = {"az": 180.0, "el": 30.0, "hfov": 10.0}
+        star = (180.6, 30.0)                                 # the target flies straight through it
+        lk = TargetLock(640, 360, 0.0, 6, 6)
+        stolen = 0
+        for i in range(60):
+            ts = i / 30
+            taz = 180.0 + 0.6 * ts                           # 0.6 deg/s, reaching the star at t = 1 s
+            pose["az"] = taz                                 # the head keeps the target centred
+            tx, ty = geo.azel_to_pixel(taz, 30.0, 1280, 720, pose["az"], 30.0, 10.0)
+            sx, sy = geo.azel_to_pixel(*star, 1280, 720, pose["az"], 30.0, 10.0)
+            target = Det(tx, ty, int(tx), int(ty), 6, 6, 30, 5.0, 1)
+            st = Det(sx, sy, int(sx), int(sy), 6, 6, 30, 9.0, 1)   # brighter than the target
+            dets = DAU._drop_fixed_sky(S(), lk, [target, st], ts, pose)
+            if ts >= 0.5:
+                if abs(taz - star[0]) > 0.03:                # right on top of the star the two can't be told
+                    self.assertIn(target, dets)              # apart, and the lock coasts for a frame or two
+                stolen += st in dets and math.hypot(sx - tx, sy - ty) < 40
+            lk.update(dets, ts, 25.0, (tx, ty))
+            lk.add_azel(ts, *geo.pixel_to_azel(lk.x, lk.y, 1280, 720, pose["az"], 30.0, 10.0))
+        self.assertEqual(stolen, 0)
+        self.assertAlmostEqual(lk.az, 180.0 + 0.6 * 59 / 30, delta=0.05)   # still on the target, past the star
+
+
+class NightViewSteady(unittest.TestCase):
+    def test_smeared_stars_do_not_turn_the_grain_up(self):
+        from ufodap.nightview import NightView
+        rng = np.random.default_rng(1)
+        still = np.full((720, 1280, 3), 40, np.uint8)
+        for _ in range(30):
+            x, y = int(rng.uniform(20, 1260)), int(rng.uniform(20, 700))
+            cv2.circle(still, (x, y), 2, (230, 230, 230), -1)
+        grain = lambda: np.clip(40 + rng.normal(0, 3, (720, 1280, 1)), 0, 255).astype(np.uint8).repeat(3, 2)
+        nv = NightView()
+        for _ in range(30):
+            nv.apply(np.maximum(still, grain()))
+        hi0 = nv.white
+        for _ in range(60):                                  # slewing: the stars are gone, only grain
+            out = nv.apply(grain())
+        self.assertGreater(nv.white, 0.5 * hi0)              # the white point has hardly fallen
+        self.assertLess(float(np.mean(out[..., 0] > 40)), 0.01)   # and the grain is still black
+
+
+class SkyOverlay(unittest.TestCase):
+    def test_planets_and_stars_are_labelled_where_they_are(self):
+        from ufodap import hud
+        from ufodap.mission import Mission
+        m = Mission.__new__(Mission)
+        m.cfg = config.load(None)
+        m.overlay_cache = {}
+
+        class Cat:
+            def snapshot(self, n):
+                return [{"name": "ISS (ZARYA)", "az": 100.0, "el": 40.0, "t": 1000.0, "daz": 1.0, "del": 0.5,
+                         "sunlit": True}]
+        m.satcat = Cat()
+
+        class D:
+            site_id = "A"
+        objs = m.overlay_objects(D(), 1001.0)
+        kinds = {o["kind"] for o in objs}
+        self.assertIn("star", kinds)
+        sat = next(o for o in objs if o["kind"] == "sat")
+        self.assertAlmostEqual(sat["az"], 101.0)                 # moved on to frame time
+        self.assertAlmostEqual(sat["el"], 40.5)
+        star = next(o for o in objs if o["kind"] == "star" and o["el"] > 10)
+        pose = {"az": star["az"], "el": star["el"], "hfov": 20.0}
+        img = np.zeros((720, 1280, 3), np.uint8)
+        hud.sky(img, pose, [star])
+        self.assertEqual(int(img[355:366, 635:646].max()), 0)  # the star itself is left clear ...
+        self.assertGreater(int(img[340:380, 620:700].max()), 100)   # ... with a marker and a name around it
+
+
 class RfWaterfall(unittest.TestCase):
     """The engine keeps the waterfall whether or not a page is open, and a real receiver's survives a restart."""
 

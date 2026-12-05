@@ -94,6 +94,7 @@ class Mission:
         self.last_disk_check = 0.0
         self.disk_free_gb = 999.0
         self.sky_cache = (0.0, [])
+        self.overlay_cache = {}
         self.notifier = Notifier(cfg)
         self.satcat = astro.SatCatalog(cfg, self.data_dir, a["lat"], a["lon"], a["alt_m"])
 
@@ -727,6 +728,8 @@ class Mission:
             d.auto_zoom = bool(c.get("value", not d.auto_zoom))
         elif cmd == "debug":
             d.debug_view = bool(c.get("value", not d.debug_view))
+        elif cmd == "sky":
+            d.sky_overlay = bool(c.get("value", not d.sky_overlay))
         elif cmd == "release":
             d.release()
         elif cmd == "lock_at":
@@ -904,6 +907,30 @@ class Mission:
                      "mag": o["mag"]} for o in astro.bright_objects(t, a["lat"], a["lon"], 3.0, 2.3)]
             self.sky_cache = (t, objs)
         return self.sky_cache[1]
+
+    def overlay_objects(self, d, t):
+        """What the video overlay labels for one camera: planets, bright stars, the Moon and Sun, and
+        catalogued satellites. Fixed-sky positions are recomputed each second (they drift ~0.004 deg/s);
+        satellites carry rates so the overlay can place them at frame time."""
+        site = self.cfg["sites"][d.site_id]
+        cache = self.overlay_cache.get(d.site_id)
+        if not cache or t - cache[0] > 1.0:
+            objs = [{"name": o["name"].title(), "kind": o["kind"], "az": o["az"], "el": o["el"], "mag": o["mag"]}
+                    for o in astro.bright_objects(t, site["lat"], site["lon"], -1.0, 3.5)]
+            maz, mel, frac = astro.moon_azel(t, site["lat"], site["lon"], site["alt_m"])
+            if mel > -1:
+                objs.append({"name": f"Moon {frac * 100:.0f}%", "kind": "moon", "az": maz, "el": mel, "mag": -10})
+            saz, sel = sun_azel(t, site["lat"], site["lon"])
+            if sel > -1:
+                objs.append({"name": "Sun", "kind": "sun", "az": saz, "el": sel, "mag": -26})
+            cache = (t, objs)
+            self.overlay_cache[d.site_id] = cache
+        out = list(cache[1])
+        for s in self.satcat.snapshot(200):
+            dt = max(0.0, min(3.0, t - s.get("t", t)))
+            out.append({"name": s["name"], "kind": "sat", "az": s["az"] + s.get("daz", 0) * dt,
+                        "el": s["el"] + s.get("del", 0) * dt, "sunlit": s.get("sunlit", True)})
+        return out
 
     def _cue(self, c):
         """Point one DAU at the target another DAU holds (handoff for triangulation)."""
