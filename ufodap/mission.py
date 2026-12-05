@@ -146,6 +146,7 @@ class Mission:
             th.join(timeout=60)
         for d in self.daus:
             d.running = False
+            d.viewer.running = False
             d.source.stop()
             d.ptz.close()
         for b in self.raw_buffers.values():

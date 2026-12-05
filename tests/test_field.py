@@ -601,6 +601,52 @@ class AngleFit(unittest.TestCase):
         self.assertEqual(p, before)
 
 
+class NightViewPicture(unittest.TestCase):
+    def _sky(self, w=3840, h=2160, seed=7):
+        rng = np.random.default_rng(seed)
+        y = np.linspace(0, 1, h, dtype=np.float32)[:, None]
+        sky = 40 + 30 * y + rng.normal(0, 4, (h, w)).astype(np.float32)     # grain, brighter towards the horizon
+        stars = [(int(rng.uniform(50, w - 50)), int(rng.uniform(50, h - 50))) for _ in range(40)]
+        img = np.repeat(np.clip(sky, 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+        for x, yy in stars:
+            cv2.circle(img, (x, yy), 3, (200, 200, 200), -1)
+        return img, stars
+
+    def test_black_sky_and_bright_stars(self):
+        from ufodap.nightview import NightView
+        img, stars = self._sky()
+        nv = NightView()
+        nv.apply(img)
+        out = nv.apply(img)
+        g = out[..., 0]
+        top, bottom = g[100:400, 100:-100], g[-400:-100, 100:-100]
+        self.assertLess(float(np.mean(top > 10)), 0.02)         # sky black at the top ...
+        self.assertLess(float(np.mean(bottom > 10)), 0.02)      # ... and towards the brighter horizon
+        self.assertTrue(all(g[y, x] > 200 for x, y in stars))    # every star clearly visible
+        t = time.perf_counter()
+        for _ in range(5):
+            nv.apply(img)
+        self.assertLess((time.perf_counter() - t) / 5, 0.08)    # a 4K frame in well under a frame time
+
+    def test_overlay_on_a_full_size_frame(self):
+        from ufodap.viewer import ViewRenderer
+
+        class D:
+            id, cam = "cam1", {}
+        vr = ViewRenderer(D())
+        pic = np.full((2160, 3840, 3), 50, np.uint8)
+        before = pic.copy()
+        overlay = np.ones((720, 1280, 3), np.uint8)
+        cv2.rectangle(overlay, (600, 340), (680, 380), (0, 0, 255), 2)       # a target box at processing size
+        mask = ((overlay != 1).any(axis=2)).astype(np.uint8) * 255
+        for night, hq, width in ((False, True, 3840), (True, True, 3840), (True, False, 1280)):
+            out = cv2.imdecode(np.frombuffer(vr.render(pic, overlay, mask, night, hq), np.uint8), 1)
+            self.assertEqual(out.shape[1], width)
+            k = width / 1280
+            self.assertGreater(int(out[int(340 * k), int(640 * k), 2]), 150)  # the box, scaled to the picture
+        self.assertTrue(np.array_equal(pic, before))            # the DAU's frame is never painted on
+
+
 class DashboardFocus(unittest.TestCase):
     def test_a_held_focus_move_stops_by_itself(self):
         from ufodap import dahua

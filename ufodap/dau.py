@@ -11,6 +11,7 @@ import numpy as np
 from . import geo, hud, osdclean
 from .detect import SkyDetector
 from .track import MultiTracker, TargetLock
+from .viewer import ViewRenderer
 
 log = logging.getLogger("ufodap.dau")
 
@@ -63,6 +64,11 @@ class DAU(threading.Thread):
         self.stalls = 0
         self.last_frame_wall = time.time()
         self.track_err = None
+        self.viewer = ViewRenderer(self, cfg["processing"].get("view_jpeg_quality", 85))
+
+    def start(self):
+        self.viewer.start()
+        super().start()
 
     # ------------------------------------------------------------ commands
     def lock_at(self, x, y):
@@ -178,11 +184,25 @@ class DAU(threading.Thread):
 
         aircraft = self.mission.aircraft_cache
         img = proc.copy()
-        if self.debug_view and self.det.diff_vis is not None:
-            dv = np.clip(self.det.diff_vis * (255.0 / max(1.0, self.det.last_threshold * 2)), 0, 255).astype(np.uint8)
-            img = cv2.applyColorMap(dv, cv2.COLORMAP_INFERNO)
-        hud.draw(img, self, pose, ts, self.tracks, self.lock, aircraft, self.mission.recording,
-                 self.mission.hud_state)
+        if self.viewer.active() and not self.debug_view:
+            # Night view / full resolution for the page. The overlay is drawn once, on a canvas of 1s (its text
+            # shadows are 0), and laid over both the normal picture and the one the renderer makes.
+            canvas = np.ones((self.H, self.W, 3), np.uint8)
+            hud.draw(canvas, self, pose, ts, self.tracks, self.lock, aircraft, self.mission.recording,
+                     self.mission.hud_state)
+            for y0, y1 in ((0, 30), (self.H - 30, self.H)):         # the bars: darken the picture instead
+                band = canvas[y0:y1]
+                band[cv2.inRange(band, (0, 0, 0), (0, 0, 0)) > 0] = 1
+                img[y0:y1] = cv2.multiply(img[y0:y1], (0.45, 0.45, 0.45, 0))
+            mask = cv2.bitwise_not(cv2.inRange(canvas, (1, 1, 1), (1, 1, 1)))
+            cv2.copyTo(canvas, mask, img)
+            self.viewer.submit(full if full is not None else proc, canvas, mask)
+        else:
+            if self.debug_view and self.det.diff_vis is not None:
+                dv = np.clip(self.det.diff_vis * (255.0 / max(1.0, self.det.last_threshold * 2)), 0, 255).astype(np.uint8)
+                img = cv2.applyColorMap(dv, cv2.COLORMAP_INFERNO)
+            hud.draw(img, self, pose, ts, self.tracks, self.lock, aircraft, self.mission.recording,
+                     self.mission.hud_state)
         ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.q])
         jpg = jpg.tobytes()
         with self.jpeg_cond:

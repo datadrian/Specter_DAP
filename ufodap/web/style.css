@@ -93,6 +93,7 @@ main { position: relative; overflow: hidden; }
 #v-ops { grid-template-columns: 1fr 1fr 430px; grid-template-rows: auto minmax(0, 1fr); }
 .cam .video { position: relative; background: #000; aspect-ratio: 16 / 9; cursor: crosshair; overflow: hidden; }
 .cam .video img { width: 100%; height: 100%; display: block; object-fit: contain; }
+.cam .video:fullscreen { aspect-ratio: auto !important; width: 100vw !important; height: 100vh !important; }
 .cam .video .hint { position: absolute; right: 8px; top: 34px; font: 10px var(--mono); color: rgba(255,255,255,.35); pointer-events: none; }
 .cam.c1 .ph b { color: var(--cam1); } .cam.c2 .ph b { color: var(--cam2); }
 .ctrl { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--line); flex-wrap: wrap; }

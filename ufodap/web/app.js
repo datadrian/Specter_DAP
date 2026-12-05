@@ -31,6 +31,10 @@ function fit(c) {
 /** Live video URL. Video is served on its own port so it never uses up the browser's connections for commands. */
 const streamUrl = (id, fps) => `${location.protocol}//${location.hostname}:${S.stream_port || location.port}/stream/${id}.mjpg?fps=${fps}&m=${S.mission_id}`;
 const camColor = i => CAMCOL[i % CAMCOL.length];
+// Per-camera picture choices, kept in this browser: night view (black sky) and full resolution.
+const VIEWPREF = JSON.parse(localStorage.getItem("ufodapView") || "{}");
+const viewPref = id => VIEWPREF[id] || (VIEWPREF[id] = { night: false, hq: false });
+const camUrl = id => streamUrl(id, 20) + (viewPref(id).night ? "&night=1" : "") + (viewPref(id).hq ? "&hq=1" : "");
 
 // ---------------------------------------------------------------- navigation
 function setView(v) {
@@ -177,7 +181,7 @@ function buildCams(daus) {
     <div class="panel cam c${i + 1} ${solo ? "solo" : ""}" id="cam-${d.id}" style="grid-column:${solo ? "1 / 3" : i + 1};grid-row:1">
       <div class="ph"><b>${esc(d.name)}</b><span>${esc(d.site_name)}</span>
         <div class="r"><span class="mode" data-f="mode"></span><span class="dim" data-f="src"></span></div></div>
-      <div class="video"><img data-src="${streamUrl(d.id, 20)}" alt="">
+      <div class="video"><img data-src="${camUrl(d.id)}" alt="">
         <div class="hint" data-f="hint">CLICK TO DESIGNATE TARGET</div></div>
       <div class="telem">
         <div><small>AZIMUTH</small><span data-f="az"></span></div><div><small>ELEVATION</small><span data-f="el"></span></div>
@@ -191,6 +195,10 @@ function buildCams(daus) {
         <button class="btn" data-c="follow" title="Move the camera to keep the target centred">FOLLOW</button>
         <button class="btn" data-c="auto_zoom" title="Zoom in on a held target">AUTO-ZOOM</button>
         <button class="btn" data-c="debug" title="Show the detector's difference image">DIFF</button>
+        <span class="sep"></span>
+        <button class="btn" data-v="night" title="Night view: black sky, stars and anything moving stand out (your screen only: detection and recordings use the normal picture)">NIGHT</button>
+        <button class="btn" data-v="hq" title="Full resolution: the camera's own picture size instead of 1280×720 (more network and processing)">FULL RES</button>
+        <button class="btn" data-v="fs" title="Fill the screen with this camera (Esc to leave)">⛶</button>
         <span class="sep"></span>
         <button class="btn warn" data-c="release" title="Drop the current target">RELEASE</button>
         ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>`}
@@ -278,6 +286,17 @@ function buildCams(daus) {
     };
     $$("[data-j]", el).forEach(b => { const [p, t] = b.dataset.j.split(",").map(Number); hold(b, { pan: p, tilt: t, speed: 0.25 }); });
     $$("[data-z]", el).forEach(b => hold(b, { zoom: +b.dataset.z }));
+    // Picture: night view and full resolution are separate streams from the engine; fullscreen is the browser's.
+    const showPref = () => $$("[data-v]", el).forEach(b => b.classList.toggle("on", !!viewPref(d.id)[b.dataset.v]));
+    showPref();
+    $$("[data-v]", el).forEach(b => b.onclick = () => {
+      if (b.dataset.v === "fs") return document.fullscreenElement ? document.exitFullscreen() : $(".video", el).requestFullscreen();
+      viewPref(d.id)[b.dataset.v] = !viewPref(d.id)[b.dataset.v];
+      localStorage.setItem("ufodapView", JSON.stringify(VIEWPREF));
+      img.dataset.src = camUrl(d.id);
+      if (view === "ops") img.src = img.dataset.src;
+      showPref();
+    });
     // Focus: held buttons repeat the move; the engine stops the lens 0.4 s after the last one.
     $$("[data-fh]", el).forEach(b => {
       let h = null;

@@ -163,7 +163,8 @@ def make_handler(app):
                 if path.startswith("/static/"):
                     return self._file(self._safe_join(WEB, path[len("/static/"):]))
                 if path.startswith("/stream/"):
-                    return self._mjpeg(path.split("/")[-1].split(".")[0], float(qs.get("fps", ["20"])[0]))
+                    return self._mjpeg(path.split("/")[-1].split(".")[0], float(qs.get("fps", ["20"])[0]),
+                                       qs.get("night", ["0"])[0] == "1", qs.get("hq", ["0"])[0] == "1")
                 if path.startswith("/snapshot/"):
                     d = m.dau(path.split("/")[-1].split(".")[0])
                     _, jpg = d.wait_jpeg(0, 0.1)
@@ -199,16 +200,22 @@ def make_handler(app):
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass
 
-        def _mjpeg(self, cam, fps):
+        def _mjpeg(self, cam, fps, night=False, hq=False):
             d = self.m.dau(cam)
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=ufodapframe")
             self.send_header("Cache-Control", "no-cache, no-store")
             self.send_header("Connection", "close")
             self.end_headers()
-            seq, period, last = 0, 1.0 / max(1.0, fps), 0.0
+            seq, vseq, period, last = 0, 0, 1.0 / max(1.0, fps), 0.0
+            special = night or hq
             while d.running:  # ends when the engine is reloaded; the UI reconnects
-                seq, jpg = d.wait_jpeg(seq, 2.0)
+                if special and not d.debug_view:
+                    vseq, jpg = d.viewer.wait(night, hq, vseq, 2.0)
+                    if jpg is None:              # the renderer has not produced one yet: show the normal picture
+                        seq, jpg = d.wait_jpeg(seq, 0.5)
+                else:
+                    seq, jpg = d.wait_jpeg(seq, 2.0)
                 now = time.time()
                 if not jpg or now - last < period:
                     continue
