@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#04070b">
 <title>UFO DAP · Remote</title>
+<meta name="referrer" content="no-referrer">
 <style>
   :root { --bg: #04070b; --panel: #08111a; --line: #15293a; --line2: #1f3d55; --text: #d3e4ef; --dim: #6d879b; --cyan: #3cc8f5;
     --green: #3ddc84; --amber: #ffb020; --red: #ff4d5e; --mono: Consolas, "SF Mono", Menlo, monospace; }
@@ -53,18 +54,43 @@
   #banner.on { display: block; }
   #offline { display: none; background: #3a2a05; color: var(--amber); padding: 8px 12px; font: 12px var(--mono); text-align: center; }
   #offline.on { display: block; }
+  #ctl { display: none; } body.ctl #ctl { display: block; }
+  .tg { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 10px 12px 0; }
+  .tg button, .row2 button, .row2 select, .pad button { background: #0a1722; border: 1px solid var(--line2); color: var(--text); border-radius: 5px; height: 44px; font: 600 11px system-ui; letter-spacing: 1px; touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+  .tg button.on, .row2 button.on, .row2 select.on { color: #02150a; background: var(--cyan); border-color: var(--cyan); }
+  .row2 { display: flex; gap: 6px; padding: 10px 12px 0; } .row2 > * { flex: 1; }
+  .row2 button.live { background: #123a25; border-color: var(--green); color: #d6ffe6; } .row2 button.end { background: #3a0f14; border-color: var(--red); color: #fff; }
+  .row2 button.warn { color: var(--amber); border-color: var(--amber); }
+  .pad { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; padding: 10px 12px 12px; }
+  .pad button { height: 56px; font-size: 20px; } .pad button:active { background: var(--cyan); color: #02150a; }
+  .hint { padding: 8px 12px 0; color: var(--dim); font-size: 11px; letter-spacing: 1px; }
+  .video { position: relative; } .video .tap { position: absolute; left: 6px; bottom: 6px; font: 10px var(--mono); color: var(--dim); background: rgba(0,0,0,.5); padding: 2px 6px; border-radius: 3px; display: none; }
+  body.ctl .video .tap { display: block; }
+  a.full { color: var(--cyan); font-size: 11px; letter-spacing: 1px; text-decoration: none; white-space: nowrap; display: none; } body.ctl a.full { display: inline; }
 </style>
 </head>
 <body>
-<header><b>UFO DAP</b><span class="proj" id="proj"></span><span class="pill" id="pill">STANDBY</span></header>
+<header><b>UFO DAP</b><span class="proj" id="proj"></span><a class="full" href="/?full=1">DASHBOARD ▸</a><span class="pill" id="pill">STANDBY</span></header>
 <div id="offline">Lost contact with the control computer — retrying…</div>
 <div id="banner"></div>
 <main>
   <div class="card">
     <div class="tabs" id="tabs"></div>
-    <div class="video"><img id="vid" alt=""></div>
+    <div class="video"><img id="vid" alt=""><span class="tap" id="taphint">TAP: DESIGNATE TARGET</span></div>
     <div class="cls" id="cls">NO TARGET</div>
     <div class="kv" id="kv"></div>
+    <div id="ctl">
+      <div class="row2"><button id="go">GO LIVE</button><select id="pair"><option value="independent">INDEPENDENT</option><option value="linked">LINKED</option><option value="split">SPLIT SKY</option></select></div>
+      <div class="tg">
+        <button data-t="arm">DETECT</button><button data-t="follow">FOLLOW</button><button data-t="auto_zoom">ZOOM</button><button data-t="manual">MANUAL</button>
+        <button data-t="sky">SKY</button><button data-t="sky_const">CONST</button><button data-c="release" class="warn">RELEASE</button><button data-c="home">HOME</button>
+      </div>
+      <div class="row2"><button id="photo">EXPOSE 5 MIN</button><button id="survey">SURVEY</button><button id="nightv">NIGHT VIEW</button></div>
+      <div class="pad">
+        <button data-z="-1">−</button><button data-j="-1,0">◀</button><button data-j="0,1">▲</button><button data-j="1,0">▶</button><button data-z="1">+</button>
+        <span></span><span></span><button data-j="0,-1">▼</button><span></span><span></span>
+      </div>
+    </div>
   </div>
   <div>
     <div class="card"><h3>SYSTEM <span id="clock"></span></h3><div class="chips" id="chips"></div></div>
@@ -112,7 +138,50 @@ $("#mark").onclick = async () => {
   if (!r.ok) alert("Could not send the note.");
 };
 
-const streamUrl = id => `${location.protocol}//${location.hostname}:${S.stream_port || location.port}/stream/${id}.mjpg?fps=6&m=${mission}`;
+let nightView = localStorage.getItem("ufodapNightView") === "1";
+const streamUrl = id => `${location.protocol}//${location.hostname}:${S.stream_port || location.port}/stream/${id}.mjpg?fps=8&m=${mission}${nightView ? "&night=1" : ""}`;
+const api = async (cmd, body = {}) => {
+  const r = await fetch("/api/cmd", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cmd, cam, ...body }) });
+  const j = r.ok ? await r.json() : { ok: false, error: r.status === 403 ? "This device may only watch" : "Command failed" };
+  if (j && j.ok === false && j.error) alert(j.error);
+  return j;
+};
+const dau = () => S && S.daus.find(x => x.id === cam);
+document.querySelectorAll("[data-t]").forEach(b => b.onclick = () => api(b.dataset.t, { value: !b.classList.contains("on") }));
+document.querySelectorAll("[data-c]").forEach(b => b.onclick = () => api(b.dataset.c));
+$("#go").onclick = () => {
+  if (!S.live) return api("go_live");
+  if (confirm("End the live session? Detection and automatic recording stop.")) api("standby");
+};
+$("#pair").onchange = () => api("pair_mode", { value: $("#pair").value });
+$("#photo").onclick = () => {
+  const ph = (S.photo || {})[cam], on = ph && ph.state !== "done";
+  api("photo", on ? { action: "stop" } : { action: "start", mode: "exposure", duration_s: 300 });
+};
+$("#survey").onclick = () => confirm("Survey the whole sky? The camera tours about 20 positions (2-4 minutes) and comes back.") && api("photo", { action: "start", mode: "survey" });
+$("#nightv").onclick = () => { nightView = !nightView; localStorage.setItem("ufodapNightView", nightView ? "1" : ""); setCam(cam); };
+// hold to move: a jog every 220 ms while the finger is down
+const hold = (b, payload) => {
+  let h = null;
+  const go = () => api("jog", { hold: 0.35, ...payload });
+  const stop = () => { if (h) { clearInterval(h); h = null; } };
+  b.onpointerdown = e => { e.preventDefault(); b.setPointerCapture?.(e.pointerId); go(); h = setInterval(go, 220); };
+  b.onpointerup = b.onpointercancel = b.onpointerleave = stop;
+  b.oncontextmenu = e => e.preventDefault();
+};
+document.querySelectorAll("[data-j]").forEach(b => { const [p, t] = b.dataset.j.split(",").map(Number); hold(b, { pan: p, tilt: t, speed: 0.12 }); });
+document.querySelectorAll("[data-z]").forEach(b => hold(b, { zoom: +b.dataset.z }));
+// tap the picture: designate a target there, or in MANUAL centre the camera on that point
+$("#vid").onclick = ev => {
+  const d = dau();
+  if (!d || !document.body.classList.contains("ctl")) return;
+  const r = $("#vid").getBoundingClientRect(), [W, H] = d.proc_res, sc = Math.min(r.width / W, r.height / H);
+  const x = (ev.clientX - r.left - (r.width - W * sc) / 2) / sc, y = (ev.clientY - r.top - (r.height - H * sc) / 2) / sc;
+  if (x < 0 || y < 0 || x > W || y > H) return;
+  if (!d.manual) return api("lock_at", { x, y });
+  const dpp = d.pose.hfov / W, c = Math.max(0.17, Math.cos(d.pose.el * Math.PI / 180));
+  api("aim", { az: d.pose.az + (x - W / 2) * dpp / c, el: d.pose.el - (y - H / 2) * dpp });
+};
 function setCam(id) {
   cam = id;
   $("#vid").src = document.hidden ? "" : streamUrl(id);
@@ -132,6 +201,22 @@ function render() {
   $("#clock").textContent = S.utc.slice(11, 19) + "Z";
   if (mission !== S.mission_id || !S.daus.some(d => d.id === cam)) { mission = S.mission_id; if (S.daus.length) setCam(S.daus[0].id); }
   const d = S.daus.find(x => x.id === cam);
+  const ctl = !!(S.client && S.client.control);
+  document.body.classList.toggle("ctl", ctl);
+  if (ctl && d) {
+    document.querySelectorAll("[data-t]").forEach(b => b.classList.toggle("on", !!d[{ arm: "armed" }[b.dataset.t] || b.dataset.t]));
+    $('[data-c="release"]').disabled = !d.lock;
+    const go = $("#go"); go.textContent = S.live ? "END SESSION" : "GO LIVE"; go.className = S.live ? "end" : "live";
+    const pr = S.pair || {}, ps = $("#pair");
+    ps.style.display = S.daus.length > 1 ? "" : "none";
+    if (document.activeElement !== ps && pr.mode) ps.value = pr.mode;
+    ps.classList.toggle("on", !!pr.mode && pr.mode !== "independent");
+    const ph = (S.photo || {})[cam], on = ph && ph.state !== "done";
+    $("#photo").textContent = on ? "STOP PHOTO" : "EXPOSE 5 MIN"; $("#photo").classList.toggle("on", !!on);
+    $("#survey").disabled = !!on;
+    $("#nightv").classList.toggle("on", nightView);
+    $("#taphint").textContent = d.manual ? "TAP: CENTRE HERE" : "TAP: DESIGNATE TARGET";
+  }
   if (d) {
     const l = d.lock, cls = $("#cls");
     cls.textContent = l ? `TGT-${String(l.id).padStart(3, "0")} · ${l.classification}` : (d.armed ? "SEARCHING — NO TARGET" : "STANDBY — NO TARGET");

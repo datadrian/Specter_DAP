@@ -242,6 +242,9 @@ DEFAULT = {
         # Phone / tablet view over the local network, protected by a PIN.
         "enabled": False,
         "pin": "",
+        # Full control from a signed-in device (cameras, go live, settings, everything the main screen does).
+        # Off: remote devices only watch and add log notes.
+        "control": False,
     },
     "sim": {
         "mode": "night",

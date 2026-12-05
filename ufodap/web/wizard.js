@@ -57,7 +57,7 @@ async function openWizard() {
       adsb: cfg.adsb.source === "dump1090" ? "receiver" : cfg.adsb.source, adsb_url: cfg.adsb.url,
       adsb_dev: cfg.adsb.device_index, rf_dev: cfg.rf.device_index, sat: cfg.satellites.source,
       topic: cfg.notify.ntfy_topic, n_unid: cfg.notify.unidentified, n_event: cfg.notify.event, n_session: cfg.notify.session,
-      remote_on: cfg.remote.enabled, pin: cfg.remote.pin, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
+      remote_on: cfg.remote.enabled, pin: cfg.remote.pin, remote_ctl: !!cfg.remote.control, rf: cfg.rf.source, sensors: cfg.sensors.source, serial: cfg.sensors.serial_port,
       msdau_host: (cfg.msdau || {}).host || "", rf_f0: cfg.rf.msdau_start_mhz ?? 24, rf_f1: cfg.rf.msdau_stop_mhz ?? 1766,
       weather: cfg.weather.source, pre: cfg.record.pre_s, post: cfg.record.post_s,
       sens: cfg.detect.k_sigma >= 5.5 ? "low" : cfg.detect.k_sigma <= 4.5 ? "high" : "normal",
@@ -99,7 +99,7 @@ function payload(finish = false) {
       msdau: { host: (W.mod.msdau_host || "").trim() },
       satellites: { source: W.mod.sat },
       notify: { ntfy_topic: (W.mod.topic || "").trim(), unidentified: W.mod.n_unid, event: W.mod.n_event, session: W.mod.n_session },
-      remote: { enabled: W.mod.remote_on, pin: String(W.mod.pin || "").trim() },
+      remote: { enabled: W.mod.remote_on, pin: String(W.mod.pin || "").trim(), control: !!W.mod.remote_ctl },
       sensors: { source: W.mod.sensors, serial_port: W.mod.serial, trigger_records: W.mod.sens_rec },
       weather: { source: W.mod.weather }, record: { pre_s: +W.mod.pre, post_s: +W.mod.post },
       detect: { k_sigma: sens }, follow: { release_identified_s: +W.mod.release },
@@ -181,6 +181,7 @@ function validate(key) {
   if (key === "sensors" && ["receiver", "hybrid"].includes(W.mod.adsb) && W.mod.rf === "rtl_power" && +W.mod.adsb_dev === +W.mod.rf_dev)
     return "ADS-B and the RF sweep are set to the same dongle. Each needs its own (for example 0 and 1).";
   if (key === "remote" && W.mod.remote_on && !/^\d{4,8}$/.test(String(W.mod.pin || "").trim())) return "Remote view needs a PIN of 4 to 8 digits.";
+  if (key === "remote" && W.mod.remote_on && W.mod.remote_ctl && !/^\d{6,8}$/.test(String(W.mod.pin || "").trim())) return "Remote control needs a PIN of 6 to 8 digits: it can move the cameras and change settings.";
   return "";
 }
 /** Open the wizard directly on one step (settings unchanged). */
@@ -616,13 +617,14 @@ function stepRemote() {
          <label class="chk"><input type="checkbox" data-w="mod.n_event"> Every recorded event</label>
          <label class="chk"><input type="checkbox" data-w="mod.n_session"> Session started / ended</label>
          <div class="dim" style="font-size:11px;margin-top:4px">Alerts are short text sent through ntfy.sh — no video and no location. Anyone who knows the topic name can read them, so keep it private.</div>`)}
-      ${row("PHONE / TABLET VIEW", "Watch status, the camera and events from another device on the same network, and log sightings from the field.",
+      ${row("PHONE / TABLET / REMOTE ACCESS", "Watch status, the camera and events from another device on this network or over a VPN like Tailscale, log sightings from the field, and (with control on) run everything from there.",
         `<label class="chk"><input type="checkbox" data-w="mod.remote_on" data-re> Allow other devices on this network to connect</label>
          ${W.mod.remote_on ? `<div class="form" style="max-width:200px;margin-top:6px"><label>PIN (4–8 DIGITS)</label><input data-w="mod.pin" inputmode="numeric" maxlength="8" autocomplete="off"></div>
            <div class="dim" style="font-size:12px;margin-top:8px">On the phone or tablet, open:</div>
            <div class="mono urls">${urls.map(u => `<div>${u}</div>`).join("") || "…"}</div>
            ${W.net && !W.net.bound_all ? `<div class="amber" style="font-size:12px;margin-top:6px">Close and reopen UFO DAP once after finishing setup to switch this on. Windows may ask to allow network access — choose Private networks.</div>` : ""}
-           <div class="dim" style="font-size:11px;margin-top:4px">Remote devices can only watch and add log notes; they cannot move cameras or change settings.</div>` : ""}`)}
+           <label class="chk" style="margin-top:8px"><input type="checkbox" data-w="mod.remote_ctl" data-re> Full control: a device signed in with the PIN can do everything this screen can (move and zoom the cameras, go live, photography, settings)</label>
+           <div class="dim" style="font-size:11px;margin-top:4px">${W.mod.remote_ctl ? "Control needs a PIN of 6 to 8 digits. Phones get a phone control page; computers get this dashboard. Sign-ins last until UFO DAP restarts, and 15 wrong PINs from any devices pause remote sign-in for 15 minutes." : "Without full control, remote devices can only watch and add log notes."}</div>` : ""}`)}
     </div></div>`;
   bind($("#wizBody"));
   if (!W.net) fetch("/api/netinfo").then(r => r.json()).then(n => { if (W) { W.net = n; if (WSTEPS[W.step][0] === "remote") wizRender(); } });

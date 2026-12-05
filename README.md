@@ -152,7 +152,12 @@ The setup wizard (SETUP → RUN SETUP WIZARD) covers all of it:
   `pip install sgp4` and download public orbital elements from CelesTrak once a day.
 * **Sensor package**: `serial` — the device sends one JSON object per line.
 * **Weather**: `open-meteo` sends site A's coordinates to api.open-meteo.com.
-* **Alerts & remote**: push alerts through ntfy; a PIN-protected phone / tablet view at `/m`.
+* **Alerts & remote**: push alerts through ntfy; PIN-protected remote access from other devices on the
+  network or over a VPN such as Tailscale (`http://<this computer>:8040/`). By default a remote device only
+  watches and adds log notes. With **full control** on (needs a PIN of 6-8 digits), a signed-in device can do
+  everything the main screen can: computers get the dashboard, phones get a phone page (`/m`) with go live,
+  detect / follow / zoom / manual, sky labels, pair mode, photography, a hold-to-move pad, tap to designate
+  or centre, and the recorded events. 15 wrong PINs from any devices in 15 minutes pause remote sign-in.
 
 A real source that is missing shows as a red chip and a failed pre-flight line; it is never replaced
 by simulated data. **START REHEARSAL** swaps in the simulator without touching the saved settings.

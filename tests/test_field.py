@@ -3,6 +3,7 @@
 Run:  python -m unittest discover -s tests -v
 """
 import calendar
+import json
 import math
 import os
 import sys
@@ -1246,3 +1247,105 @@ class CameraPair(unittest.TestCase):
         e = pointing_error(M, pa, pb, 1280, 720)
         self.assertAlmostEqual(e["d_az"], 1.5, delta=0.1)
         self.assertAlmostEqual(e["d_el"], -0.8, delta=0.1)
+
+
+class RemoteAccess(unittest.TestCase):
+    """Remote devices: PIN sign-in, view only unless full control is on (with a PIN of 6+ digits)."""
+
+    def _serve(self, remote_cfg):
+        import http.client
+        import threading as th
+        from http.server import ThreadingHTTPServer
+        from ufodap import server
+
+        class M:
+            cmds = []
+            said = []
+
+            def command(self, c):
+                self.cmds.append(c)
+                return {"ok": True}
+
+            def state(self):
+                return {"daus": []}
+
+            def say(self, *a, **k):
+                self.said.append(a)
+
+        class App:
+            cfg = {"remote": dict(remote_cfg)}
+            mission = M()
+            rehearsal = True
+
+        server.LOGIN_TRIES.clear()
+        server.WRONG_PINS.clear()
+        H = server.make_handler(App)
+
+        class Remote(H):                               # every client counts as another device
+            def _remote(self):
+                return True
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Remote)
+        th.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+
+        def req(method, path, body=None, cookie=None, ua="Mozilla/5.0 (Windows NT 10.0)"):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            h = {"User-Agent": ua}
+            if cookie:
+                h["Cookie"] = cookie
+            if body is not None:
+                h["Content-Type"] = "application/json"
+            c.request(method, path, json.dumps(body) if body is not None else None, h)
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return r.status, data, r.getheader("Set-Cookie")
+        return App, req
+
+    def _login(self, req, pin):
+        st, _, ck = req("POST", "/api/remote/login", {"pin": pin})
+        return st, (ck or "").split(";")[0]
+
+    def test_view_only_by_default(self):
+        App, req = self._serve({"enabled": True, "pin": "123456"})
+        self.assertEqual(req("GET", "/api/state")[0], 401)
+        st, ck = self._login(req, "123456")
+        self.assertEqual(st, 200)
+        st, data, _ = req("GET", "/api/state", cookie=ck)
+        self.assertFalse(json.loads(data)["client"]["control"])
+        self.assertEqual(req("POST", "/api/cmd", {"cmd": "jog", "cam": "cam1"}, cookie=ck)[0], 403)
+        self.assertEqual(req("GET", "/api/config", cookie=ck)[0], 403)
+        self.assertEqual(req("POST", "/api/cmd", {"cmd": "mark", "text": "hi"}, cookie=ck)[0], 200)
+
+    def test_full_control_with_the_pin(self):
+        App, req = self._serve({"enabled": True, "pin": "123456", "control": True})
+        self.assertEqual(req("POST", "/api/cmd", {"cmd": "jog", "cam": "cam1"})[0], 403)     # not signed in
+        st, ck = self._login(req, "123456")
+        st, data, _ = req("GET", "/api/state", cookie=ck)
+        self.assertTrue(json.loads(data)["client"]["control"])
+        self.assertEqual(req("POST", "/api/cmd", {"cmd": "jog", "cam": "cam1", "pan": 1}, cookie=ck)[0], 200)
+        self.assertEqual(App.mission.cmds[-1]["cmd"], "jog")
+        st, data, _ = req("GET", "/", cookie=ck)
+        self.assertIn(b"<html", data.lower())
+        self.assertNotIn(b"UFO DAP \xc2\xb7 Remote", data)                  # the dashboard, not the phone page
+        st, data, _ = req("GET", "/", cookie=ck, ua="Mozilla/5.0 (Linux; Android 14) Mobile")
+        self.assertIn(b"UFO DAP \xc2\xb7 Remote", data)                     # phones get the phone page
+        self.assertEqual(req("GET", "/api/state", cookie="ufodap=forged")[0], 401)
+
+    def test_control_needs_a_six_digit_pin(self):
+        App, req = self._serve({"enabled": True, "pin": "2468", "control": True})
+        st, ck = self._login(req, "2468")
+        self.assertEqual(st, 200)
+        self.assertEqual(req("POST", "/api/cmd", {"cmd": "jog", "cam": "cam1"}, cookie=ck)[0], 403)
+
+    def test_wrong_pins_lock_out(self):
+        from ufodap import server
+        App, req = self._serve({"enabled": True, "pin": "123456", "control": True})
+        for i in range(5):
+            self.assertEqual(self._login(req, "000000")[0], 401)
+        self.assertEqual(self._login(req, "123456")[0], 429)                 # this device: wait a minute
+        server.LOGIN_TRIES.clear()
+        server.WRONG_PINS[:] = [time.time()] * 15                             # many devices guessing
+        self.assertEqual(self._login(req, "123456")[0], 429)

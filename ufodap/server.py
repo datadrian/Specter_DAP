@@ -30,17 +30,19 @@ SETUP_SECTIONS = LIVE_SECTIONS + ("weather", "remote", "msdau")
 LOCAL = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 SECRET = secrets.token_bytes(16)   # remote sign-ins last until UFO DAP restarts
 LOGIN_TRIES = {}
+WRONG_PINS = []                    # every wrong PIN from any device: too many and remote sign-in pauses for all
+REMOTE_SEEN = {}                   # address -> last time a remote device sent a command
 
 PIN_PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>UFO DAP</title><style>body{background:#04070b;color:#d3e4ef;font:16px system-ui,sans-serif;display:flex;flex-direction:column;
+<title>UFO DAP</title><meta name="referrer" content="no-referrer"><style>body{background:#04070b;color:#d3e4ef;font:16px system-ui,sans-serif;display:flex;flex-direction:column;
 align-items:center;justify-content:center;height:100vh;margin:0;gap:14px}b{letter-spacing:6px;font-size:24px}
 input{font:28px monospace;width:190px;text-align:center;background:#050c13;border:1px solid #1f3d55;color:#fff;padding:10px;border-radius:4px;letter-spacing:6px}
 button{font:600 16px system-ui;padding:12px 30px;background:#159a50;border:0;border-radius:4px;color:#02150a;letter-spacing:2px}
-small{color:#ff4d5e;min-height:18px}</style></head><body><b>UFO DAP</b><span style="color:#6d879b">Remote view &middot; enter the PIN</span>
+small{color:#ff4d5e;min-height:18px}</style></head><body><b>UFO DAP</b><span style="color:#6d879b">Remote access &middot; enter the PIN</span>
 <input id="p" inputmode="numeric" autocomplete="off" autofocus><button onclick="go()">CONNECT</button><small id="m"></small>
 <script>async function go(){const r=await fetch('/api/remote/login',{method:'POST',headers:{'Content-Type':'application/json'},
-body:JSON.stringify({pin:document.getElementById('p').value})});if(r.ok)location.href='/m';else document.getElementById('m').textContent=
-r.status==429?'Too many tries. Wait a minute.':'Wrong PIN';}
+body:JSON.stringify({pin:document.getElementById('p').value})});if(r.ok)location.href='/';else document.getElementById('m').textContent=
+r.status==429?'Too many tries. Wait and try again.':'Wrong PIN';}
 document.getElementById('p').addEventListener('keydown',e=>{if(e.key==='Enter')go()});</script></body></html>"""
 
 
@@ -130,6 +132,16 @@ def make_handler(app):
             tok = next((c.split("=", 1)[1] for c in cookie.replace(" ", "").split(";") if c.startswith("ufodap=")), "")
             return hmac.compare_digest(tok, self._token())
 
+        def _remote_control(self):
+            """A signed-in remote device may do everything the local screen can, if control is switched on."""
+            rc = app.cfg.get("remote", {})
+            # a PIN that can steer the cameras must be at least 6 digits
+            return bool(rc.get("control")) and len(str(rc.get("pin", ""))) >= 6 and self._remote_ok()
+
+        def _phone(self):
+            ua = self.headers.get("User-Agent") or ""
+            return any(k in ua for k in ("Mobi", "Android", "iPhone", "iPad"))
+
         def _html(self, text, code=200, headers=()):
             body = text.encode()
             self.send_response(code)
@@ -151,11 +163,17 @@ def make_handler(app):
                         return self.send_error(403)
                     if not self._remote_ok():
                         return self._html(PIN_PAGE) if not path.startswith("/api/") else self.send_error(401)
-                    if path in ("/", "/index.html"):
-                        path = "/m"
-                    if not (path == "/m" or path.startswith(("/static/", "/stream/", "/snapshot/", "/api/event/", "/data/"))
-                            or path == "/api/state"):
-                        return self.send_error(403)
+                    if self._remote_control():
+                        # full control: the whole dashboard; phones start on the phone page (it links to the
+                        # dashboard, which then stays put with ?full=1)
+                        if path in ("/", "/index.html") and self._phone() and "full" not in qs:
+                            path = "/m"
+                    else:
+                        if path in ("/", "/index.html"):
+                            path = "/m"
+                        if not (path == "/m" or path.startswith(("/static/", "/stream/", "/snapshot/", "/api/event/",
+                                                                 "/data/")) or path == "/api/state"):
+                            return self.send_error(403)
                 if path == "/m":
                     return self._file(os.path.join(WEB, "mobile.html"))
                 if path in ("/", "/index.html"):
@@ -175,7 +193,9 @@ def make_handler(app):
                     self.end_headers()
                     return self.wfile.write(jpg or b"")
                 if path == "/api/state":
-                    return self._json({**m.state(), "stream_port": getattr(app, "stream_port", None)})
+                    remote = self._remote()
+                    return self._json({**m.state(), "stream_port": getattr(app, "stream_port", None),
+                                       "client": {"remote": remote, "control": not remote or self._remote_control()}})
                 if path == "/api/rf/waterfall":
                     return self._json(m.rf.waterfall(int(qs.get("since", ["0"])[0] or 0)))
                 if path == "/api/config":
@@ -234,7 +254,11 @@ def make_handler(app):
                     ip, now = self.client_address[0], time.time()
                     if path == "/api/remote/login":
                         tries = [t for t in LOGIN_TRIES.get(ip, []) if now - t < 60]
-                        if len(tries) >= 5:
+                        WRONG_PINS[:] = [t for t in WRONG_PINS if now - t < 900]
+                        # 5 a minute from one device; 15 in 15 minutes from all of them together pauses every
+                        # remote sign-in until the oldest of those is 15 minutes old (a PIN that can steer the
+                        # camera must not be guessable by trying from many addresses)
+                        if len(tries) >= 5 or len(WRONG_PINS) >= 15:
                             return self.send_error(429)
                         rc = app.cfg.get("remote", {})
                         if rc.get("enabled") and str(rc.get("pin", "")) and \
@@ -243,11 +267,22 @@ def make_handler(app):
                             return self._html("ok", headers=[("Set-Cookie", f"ufodap={self._token()}; Path=/; "
                                                                            f"HttpOnly; SameSite=Strict")])
                         LOGIN_TRIES[ip] = tries + [now]
+                        WRONG_PINS.append(now)
+                        if len(WRONG_PINS) == 15:
+                            m.say("REMOTE", "15 wrong PINs in 15 minutes: remote sign-in is paused for 15 minutes",
+                                  level="warn")
                         return self.send_error(401)
-                    # A signed-in remote device may only add a note to the log.
-                    if not (self._remote_ok() and path == "/api/cmd" and body.get("cmd") == "mark"):
-                        return self.send_error(403)
-                    body = {"cmd": "mark", "text": "[remote] " + str(body.get("text", ""))[:200]}
+                    if self._remote_control():
+                        if now - REMOTE_SEEN.get(ip, 0) > 600:
+                            m.say("REMOTE", f"device {ip} is controlling UFO DAP")
+                        REMOTE_SEEN[ip] = now
+                        if path == "/api/cmd" and body.get("cmd") == "mark":
+                            body = dict(body, text="[remote] " + str(body.get("text", ""))[:200])
+                    else:
+                        # View only: a signed-in remote device may only add a note to the log.
+                        if not (self._remote_ok() and path == "/api/cmd" and body.get("cmd") == "mark"):
+                            return self.send_error(403)
+                        body = {"cmd": "mark", "text": "[remote] " + str(body.get("text", ""))[:200]}
                 if path == "/api/cmd":
                     try:
                         res = m.command(body)
