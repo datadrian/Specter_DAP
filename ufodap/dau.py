@@ -336,6 +336,7 @@ class DAU(threading.Thread):
             "track_err": self.track_err if lk else None,
             "manual": self.manual, "max_zoom": float(self.cam["ptz"].get("max_zoom", 25.0)),
             "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view,
+            "focus_locked": getattr(self, "focus_locked", None),
             "mode": self.mode_label(),
             "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),
             "noise_sigma": round(self.det.last_sigma, 2), "threshold": round(self.det.last_threshold, 1),

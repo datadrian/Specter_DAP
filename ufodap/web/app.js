@@ -200,6 +200,11 @@ function buildCams(daus) {
           <button class="btn" data-j="-1,0">◀</button><button class="btn" data-j="0,-1">▼</button><button class="btn" data-j="1,0">▶</button>
         </div>
         <button class="btn" data-z="-1" title="Zoom out">−</button><button class="btn" data-z="1" title="Zoom in">+</button>
+        ${d.simulated ? "" : `<span class="sep"></span>
+        <button class="btn" data-fo="auto" title="Focus once on what the camera sees now (aim at a bright star or distant lights)">AF</button>
+        <button class="btn" data-fh="near" title="Hold to focus nearer">◁ NEAR</button><button class="btn" data-fh="far" title="Hold to focus farther (towards infinity)">FAR ▷</button>
+        <button class="btn" data-fo="lock" title="On: manual focus, the lens never hunts on a dark sky. Off: semi-auto, it refocuses after each zoom">FOCUS LOCK</button>`}
+        <span class="sep"></span>
         <button class="btn" data-c="home" title="Return to home position">HOME</button>
         <button class="btn" data-c="set_home" title="Save the current position as home">SET HOME</button>
       </div>
@@ -273,6 +278,19 @@ function buildCams(daus) {
     };
     $$("[data-j]", el).forEach(b => { const [p, t] = b.dataset.j.split(",").map(Number); hold(b, { pan: p, tilt: t, speed: 0.25 }); });
     $$("[data-z]", el).forEach(b => hold(b, { zoom: +b.dataset.z }));
+    // Focus: held buttons repeat the move; the engine stops the lens 0.4 s after the last one.
+    $$("[data-fh]", el).forEach(b => {
+      let h = null;
+      const go = () => api("focus", { cam: d.id, action: b.dataset.fh, hold: 0.4, speed: 3 });
+      const end = () => { if (!h) return; clearInterval(h); h = null; api("focus", { cam: d.id, action: "stop" }); };
+      b.onpointerdown = e => { e.preventDefault(); go(); h = setInterval(go, 250); };
+      b.onpointerup = b.onpointerleave = b.onpointercancel = end;
+    });
+    $$("[data-fo]", el).forEach(b => b.onclick = async () => {
+      const a = b.dataset.fo === "lock" ? (live().focus_locked ? "unlock" : "lock") : "auto";
+      const r = await api("focus", { cam: d.id, action: a });
+      if (r && r.ok) toast({ auto: "Focusing once…", lock: "Focus locked (manual)", unlock: "Focus unlocked (semi-auto)" }[a]);
+    });
   });
   camsBuilt = S.mission_id;
 }
@@ -291,6 +309,8 @@ function updateCams() {
     set("manual", d.manual); el.classList.toggle("manual", !!d.manual);
     f("hint").textContent = d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
     set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug);
+    const fl = $('[data-fo="lock"]', el);
+    if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
     $('[data-c="release"]', el).disabled = !d.lock;
     const cue = $('[data-c="cue"]', el); if (cue) cue.disabled = !d.lock;
   });

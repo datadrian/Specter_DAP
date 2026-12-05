@@ -84,6 +84,31 @@ class Dahua:
     def autofocus(self):
         return self.get("/cgi-bin/devVideoInput.cgi?action=autoFocus")
 
+    def focus_move(self, direction, speed=3):
+        """Start the lens focusing nearer (direction < 0) or farther (> 0) until focus_stop()."""
+        code = "FocusNear" if direction < 0 else "FocusFar"
+        self.get(f"/cgi-bin/ptz.cgi?action=start&channel=1&code={code}&arg1=0&arg2={max(1, min(8, int(speed)))}&arg3=0")
+        return code
+
+    def focus_stop(self, code="FocusFar"):
+        return self.get(f"/cgi-bin/ptz.cgi?action=stop&channel=1&code={code}&arg1=0&arg2=0&arg3=0")
+
+    def focus_locked(self):
+        """True when the focus profile in use is manual (mode 4), False when it focuses itself, None if unknown."""
+        try:
+            ex = self.get_config("VideoInMode").get("VideoInMode[0].ConfigEx", "Day")
+            f = self.get_config("VideoInFocus")
+        except DahuaError:
+            return None
+        names = {k[:-5]: v for k, v in f.items() if k.startswith("VideoInFocus[0][") and k.endswith(".Name")}
+        key = next((k for k, v in names.items() if v == ex), "VideoInFocus[0][0]")
+        mode = f.get(key + ".Mode")
+        return None if mode is None else mode == "4"
+
+    def unlock_focus(self):
+        """Semi-automatic focus (mode 3): the camera refocuses after a zoom, then holds."""
+        return [self._switch("VideoInFocus", "3", lambda k, v: k.endswith(".Mode"), "Unlock focus (semi-auto)")]
+
     # ------------------------------------------------------------ sky mode
     def _backup_path(self):
         return os.path.join(CONFIG_DIR, f"camera_backup_{self.host.replace('.', '_')}.json")

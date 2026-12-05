@@ -88,6 +88,7 @@ class Mission:
         self.last_cue = {}
         self.event_thumb = (0, None)
         self.cal = {}
+        self.focus_moves = {}
         self.reports = self._load_reports()
         self.last_disk_warn = 0.0
         self.last_disk_check = 0.0
@@ -128,6 +129,14 @@ class Mission:
             d.source.start()
             d.start()
         self.thread.start()
+        threading.Thread(target=self._read_focus_modes, daemon=True, name="focus-mode").start()
+
+    def _read_focus_modes(self):
+        """Whether each real camera's focus is locked, for the dashboard's FOCUS LOCK button."""
+        from .dahua import Dahua
+        for d in self.daus:
+            if not d.simulated:
+                d.focus_locked = Dahua.for_camera(d.cam).focus_locked()
 
     def stop(self):
         self.running = False
@@ -760,6 +769,8 @@ class Mission:
             return self.calibrate(d, c)
         elif cmd in ("sky_mode", "lock_focus", "autofocus", "restore_camera"):
             return self.camera_prep(d, cmd)
+        elif cmd == "focus":
+            return self.focus(d, c)
         elif cmd == "test_push":
             if not self.notifier.enabled:
                 return {"ok": False, "error": "set a push topic first"}
@@ -802,6 +813,62 @@ class Mission:
             del self.cal[d.id]
         return {"ok": True}
 
+    def focus(self, d, c):
+        """Focus from the dashboard. action: auto (focus once), near / far (hold: send again every few tenths of
+        a second; the lens stops by itself hold seconds after the last one), stop, lock (manual), unlock
+        (semi-auto), status."""
+        if d.simulated:
+            return {"ok": False, "error": "focus applies to real cameras"}
+        from .dahua import Dahua, DahuaError
+        act = c.get("action", "auto")
+        dh = Dahua.for_camera(d.cam)
+        fm = self.focus_moves.setdefault(d.id, {"code": None, "until": 0.0, "lock": threading.Lock()})
+        try:
+            if act in ("near", "far"):
+                with fm["lock"]:
+                    want = "FocusNear" if act == "near" else "FocusFar"
+                    if fm["code"] and fm["code"] != want:
+                        dh.focus_stop(fm["code"])
+                        fm["code"] = None
+                    if not fm["code"]:
+                        fm["code"] = dh.focus_move(-1 if act == "near" else 1, c.get("speed", 3))
+                        threading.Thread(target=self._focus_watch, args=(d, fm), daemon=True).start()
+                    fm["until"] = time.time() + min(1.0, float(c.get("hold", 0.4)))
+                return {"ok": True}
+            if act == "stop":
+                with fm["lock"]:
+                    if fm["code"]:
+                        dh.focus_stop(fm["code"])
+                        fm["code"] = None
+                return {"ok": True}
+            if act == "auto":
+                dh.autofocus()
+                self.say(d.name, "camera: focusing once")
+            elif act in ("lock", "unlock"):
+                rows = dh.lock_focus() if act == "lock" else dh.unlock_focus()
+                for r in rows:
+                    self.say(d.name, f"camera: {r['name']} - {r['detail']}")
+            d.focus_locked = dh.focus_locked()
+            return {"ok": True, "locked": d.focus_locked}
+        except DahuaError as e:
+            return {"ok": False, "error": str(e)}
+
+    def _focus_watch(self, d, fm):
+        """Stop a held focus move once the dashboard stops asking for it (button released, page closed)."""
+        from .dahua import Dahua, DahuaError
+        while True:
+            time.sleep(0.05)
+            with fm["lock"]:
+                if not fm["code"]:
+                    return
+                if time.time() >= fm["until"]:
+                    try:
+                        Dahua.for_camera(d.cam).focus_stop(fm["code"])
+                    except DahuaError as e:
+                        log.warning("focus stop failed: %s", e)
+                    fm["code"] = None
+                    return
+
     def camera_prep(self, d, cmd):
         """Dahua camera settings for sky work. Returns per-setting results."""
         if d.simulated:
@@ -824,6 +891,8 @@ class Mission:
             return {"ok": False, "error": str(e)}
         for r in rows:
             self.say(d.name, f"camera: {r['name']} - {r['detail']}")
+        if cmd in ("lock_focus", "restore_camera"):
+            d.focus_locked = dh.focus_locked()
         return {"ok": True, "rows": rows}
 
     def sky_objects(self, t):

@@ -601,6 +601,44 @@ class AngleFit(unittest.TestCase):
         self.assertEqual(p, before)
 
 
+class DashboardFocus(unittest.TestCase):
+    def test_a_held_focus_move_stops_by_itself(self):
+        from ufodap import dahua
+        from ufodap.mission import Mission
+        calls = []
+
+        class FakeCam:
+            def focus_move(self, direction, speed=3):
+                calls.append(("move", direction))
+                return "FocusNear" if direction < 0 else "FocusFar"
+
+            def focus_stop(self, code):
+                calls.append(("stop", code))
+
+        real = dahua.Dahua.for_camera
+        dahua.Dahua.for_camera = classmethod(lambda cls, cam: FakeCam())
+        try:
+            m = Mission.__new__(Mission)
+            m.focus_moves = {}
+
+            class D:
+                id, name, simulated, cam = "cam1", "DAU-1", False, {}
+            d = D()
+            for _ in range(3):                    # the button held: the page repeats the request
+                self.assertTrue(m.focus(d, {"action": "far", "hold": 0.3})["ok"])
+                time.sleep(0.1)
+            self.assertEqual(calls, [("move", 1)])          # one move, kept alive, not restarted
+            time.sleep(0.6)                                  # released (or the page closed): no more requests
+            self.assertEqual(calls, [("move", 1), ("stop", "FocusFar")])
+            m.focus(d, {"action": "near", "hold": 0.3})
+            m.focus(d, {"action": "stop"})                   # released: stops straight away
+            self.assertEqual(calls[-2:], [("move", -1), ("stop", "FocusNear")])
+            time.sleep(0.5)
+            self.assertEqual(len(calls), 4)                  # and is not stopped twice
+        finally:
+            dahua.Dahua.for_camera = real
+
+
 class RfWaterfall(unittest.TestCase):
     """The engine keeps the waterfall whether or not a page is open, and a real receiver's survives a restart."""
 
