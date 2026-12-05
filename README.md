@@ -103,6 +103,19 @@ Results go to `data/photos/<date>/<time>_<mode>/`: `deep.png` (16-bit), `deep.jp
 * **Triangulation**: rays from two sites meet at their closest approach. The fix reports
   altitude, range from each site, speed, miss distance and quality. An unidentified target
   on one DAU automatically cues the other DAU.
+* **Two cameras together** (the selector in each camera's controls):
+  * **INDEPENDENT**: each camera on its own (cameras at different sites still hand unidentified targets over
+    for triangulation).
+  * **LINKED**: both point the same way; jog, aim, zoom and home on either camera move both.
+  * **SPLIT SKY**: each camera watches its own part of the sky (side by side by default; SET HOME on the
+    second camera picks its own), twice the coverage.
+  * In LINKED and SPLIT SKY, whatever either camera locks onto, the other turns to: it is steered onto the
+    target from the first camera's track, then takes its own lock and follows (and zooms) by itself. When
+    the target is gone each goes back to its own part of the sky.
+  * **MATCH CAMERAS** makes cameras at the same site point exactly the same way. Both go to the same
+    spot, the pictures are compared (scenery by day, star patterns at night), and the second camera's
+    north, level and field of view are corrected, in up to three passes. Cameras at different sites use
+    STAR ALIGN on each instead: the stars are far enough away that both then agree.
 * **Triggers**: a qualified track starts an event. RF and sensor anomalies are logged, and
   can optionally start one too.
 

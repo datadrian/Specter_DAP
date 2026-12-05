@@ -1194,3 +1194,55 @@ class AlertsAndReports(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CameraPair(unittest.TestCase):
+    """Two cameras matched to each other, moved together, or splitting the sky."""
+
+    def _scene(self):
+        rng = np.random.default_rng(5)
+        big = cv2.GaussianBlur(rng.random((1100, 1700)).astype(np.float32) * 255, (0, 0), 3)
+        return cv2.normalize(big, None, 0, 255, cv2.NORM_MINMAX)
+
+    def test_pictures_are_matched_by_features(self):
+        from ufodap.pair import match_views
+        big = self._scene()
+        a = big[190:910, 210:1490].copy()
+        M0 = cv2.getRotationMatrix2D((640, 360), 0.6, 1.01)
+        M0[:, 2] += (23.0, -11.0)
+        b = cv2.warpAffine(a, M0, (1280, 720), borderMode=cv2.BORDER_REFLECT)
+        M, n, how = match_views(a, b)
+        self.assertEqual(how, "features")
+        q = M @ np.array([640, 360, 1.0])
+        self.assertAlmostEqual(q[0], 663.0, delta=0.5)
+        self.assertAlmostEqual(q[1], 349.0, delta=0.5)
+        # OpenCV's positive angle turns the picture anticlockwise, which in image coordinates (y down) is -0.6
+        self.assertAlmostEqual(math.degrees(math.atan2(M[1, 0], M[0, 0])), -0.6, delta=0.05)
+
+    def test_star_fields_are_matched_by_their_pattern(self):
+        from ufodap.pair import match_views
+        rng = np.random.default_rng(9)
+        stars = np.c_[rng.uniform(60, 1220, 35), rng.uniform(60, 660, 35), np.linspace(40, 6, 35)]
+        moved = stars.copy()
+        moved[:, 0] += 31.5
+        moved[:, 1] -= 18.25
+        blank = np.full((720, 1280), 20, np.float32)
+        M, n, how = match_views(blank, blank, stars, moved)
+        self.assertEqual(how, "stars")
+        self.assertGreaterEqual(n, 25)
+        self.assertAlmostEqual(M[0, 2], 31.5, delta=0.2)
+        self.assertAlmostEqual(M[1, 2], -18.25, delta=0.2)
+        M, n, why = match_views(blank, blank)
+        self.assertIsNone(M)
+
+    def test_the_correction_has_the_right_sign(self):
+        # B's picture really points 1.5 deg right and 0.8 deg low of what B reports: the scene at A's centre
+        # appears left of and above centre in B, and B's north / level must go up by 1.5 / down by 0.8.
+        from ufodap.pair import pointing_error
+        pa = {"az": 225.0, "el": 30.0, "hfov": 58.0}
+        pb = dict(pa)
+        x, y = geo.azel_to_pixel(225.0, 30.0, 1280, 720, 226.5, 29.2, 58.0)
+        M = np.array([[1.0, 0, x - 640], [0, 1.0, y - 360]])
+        e = pointing_error(M, pa, pb, 1280, 720)
+        self.assertAlmostEqual(e["d_az"], 1.5, delta=0.1)
+        self.assertAlmostEqual(e["d_el"], -0.8, delta=0.1)

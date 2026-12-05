@@ -256,6 +256,9 @@ class SimPTZ:
         self.last_cmd_t = 0.0
         self.ok = True
         self.kind = "SIM"
+        # Rehearsal of a mis-aligned camera: the picture points sim_pointing_error away from what the head
+        # reports, less whatever north / level corrections have been applied since (as on a real head).
+        self._n0, self._t0 = float(p.get("north_offset_deg", 0.0)), float(p.get("tilt_offset", 0.0))
 
     def _integrate(self, now):
         dt = min(0.2, max(0.0, now - self.t))
@@ -294,6 +297,16 @@ class SimPTZ:
                     "raw": None, "t": self.t}
 
     status = pose
+
+    def view_pose(self, pose):
+        """Where the simulated picture really points, given the pose the head reports."""
+        e = self.p.get("sim_pointing_error")
+        if not e:
+            return pose
+        v = dict(pose)
+        v["az"] = (pose["az"] + float(e.get("az", 0.0)) - (float(self.p.get("north_offset_deg", 0.0)) - self._n0)) % 360
+        v["el"] = pose["el"] + float(e.get("el", 0.0)) - (float(self.p.get("tilt_offset", 0.0)) - self._t0)
+        return v
 
     def set_rates(self, pan_dps, tilt_dps, zoom_rate=0.0, hold=0.5):
         with self.lock:
@@ -358,7 +371,7 @@ class SimCameraSource(threading.Thread):
             t = time.time()
             self.world.update(t)
             pose = self.ptz.pose(t)
-            frame = self.render(t, pose)
+            frame = self.render(t, self.ptz.view_pose(pose) if hasattr(self.ptz, "view_pose") else pose)
             with self.cond:
                 self.frame, self.meta = frame, {"pose": pose, "simulated": True}
                 self.seq += 1

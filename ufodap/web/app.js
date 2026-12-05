@@ -236,7 +236,11 @@ function buildCams(daus) {
         <button class="btn warn" data-ph="stop" title="Stop the photography (what is stacked so far is saved)">STOP PHOTO</button>
         <span class="sep"></span>
         <button class="btn warn" data-c="release" title="Drop the current target">RELEASE</button>
-        ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>`}
+        ${solo ? "" : `<button class="btn" data-c="cue" title="Point the other camera at this target">CUE ▸ ${esc(daus[1 - i]?.name || "")}</button>
+        <span class="sep"></span>
+        <select class="btn" data-pair title="How the two cameras work together. INDEPENDENT: each on its own. LINKED: both point the same way and move together. SPLIT SKY: each watches its own part of the sky (twice the coverage). In LINKED and SPLIT SKY, whatever either camera locks onto, the other turns to as well">
+          <option value="independent">INDEPENDENT</option><option value="linked">LINKED</option><option value="split">SPLIT SKY</option></select>
+        <button class="btn" data-match title="Make both cameras point exactly the same way: both go to the same spot, the pictures are compared (scenery by day, star patterns at night) and the second camera's north and level are corrected (cameras at the same site; at different sites use STAR ALIGN on each)">MATCH CAMERAS</button>`}
         <span class="sep"></span>
         <div class="jog">
           <span></span><button class="btn" data-j="0,1">▲</button><span></span>
@@ -317,6 +321,10 @@ function buildCams(daus) {
       api(c, { cam: d.id });
     });
     $("[data-sv]", el).onclick = () => openSkyView(d.id);
+    const pm = $("[data-pair]", el);
+    if (pm) pm.onchange = () => api("pair_mode", { value: pm.value }).then(r => r && r.ok === false ? toast(r.error) : toast("Cameras: " + pm.options[pm.selectedIndex].text));
+    const mb = $("[data-match]", el);
+    if (mb) mb.onclick = () => api("match_cameras").then(r => r && r.ok === false ? toast(r.error) : toast("Matching the cameras: both point at the same spot, compare pictures and correct (~20 s). Progress goes to the log."));
     $$("[data-ph]", el).forEach(b => b.onclick = () => photoCmd(d.id, b.dataset.ph, +$("[data-phdur]", el).value));
     const hold = (btn, payload) => {
       let h = null;
@@ -375,6 +383,12 @@ function updateCams() {
     if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
     $('[data-c="release"]', el).disabled = !d.lock;
     const cue = $('[data-c="cue"]', el); if (cue) cue.disabled = !d.lock;
+    const pr = S.pair || {}, pm = $("[data-pair]", el), mb = $("[data-match]", el);
+    if (pm && document.activeElement !== pm && pr.mode) pm.value = pr.mode;
+    if (pm) pm.classList.toggle("on", !!pr.mode && pr.mode !== "independent");
+    if (mb) { const run = pr.match?.state === "running"; mb.disabled = run; mb.classList.toggle("on", run); mb.textContent = run ? "MATCHING…" : "MATCH CAMERAS"; }
+    const from = (pr.slaved || {})[d.id];
+    if (from && !phOn) f("hint").textContent = `TURNING TO ${(S.daus.find(x => x.id === from) || {}).name || from}'S TARGET`;
   });
 }
 

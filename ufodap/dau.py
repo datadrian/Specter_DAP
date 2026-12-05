@@ -53,6 +53,7 @@ class DAU(threading.Thread):
         self.native_res = (self.W, self.H)
         self.pose = {"az": 0, "el": 0, "zoom": 1, "hfov": 58, "moving": False}
         self.head_rate = 0.0          # deg/s the follow last asked of the head
+        self.slaved_until = 0.0       # the other camera of a pair is steering this one onto its target
         self.tracks = []
         self.jpeg = None
         self.jpeg_seq = 0
@@ -78,10 +79,10 @@ class DAU(threading.Thread):
         super().start()
 
     # ------------------------------------------------------------ commands
-    def lock_at(self, x, y):
+    def lock_at(self, x, y, source="manual"):
         if self.manual:
             return
-        self.pending_lock = (float(x), float(y))
+        self.pending_lock = (float(x), float(y), source)
 
     def release(self, ignore=True, why="released by operator"):
         lk = self.lock
@@ -183,11 +184,11 @@ class DAU(threading.Thread):
 
         # Acquire
         if self.pending_lock:
-            x, y = self.pending_lock
+            x, y, src = self.pending_lock
             self.pending_lock = None
             if self.lock:
                 self.mission.on_lock_end(self, self.lock, "operator re-designated")
-            self.lock = TargetLock(x, y, ts, source="manual")
+            self.lock = TargetLock(x, y, ts, source=src)
             self.lock.add_azel(ts, *geo.pixel_to_azel(x, y, W, H, pose["az"], pose["el"], hfov))
             self.mission.on_lock_start(self, self.lock)
         if self.lock is None and self.armed and not self.manual and not self.calibrating and ts > self.no_autolock_until:
@@ -201,7 +202,9 @@ class DAU(threading.Thread):
         lk = self.lock
         if lk:
             self._update_lock(lk, ts, gray, pose)
-        elif self.follow and not self.manual and not self.went_home and not self.calibrating and not self.photo                 and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
+        elif self.follow and not self.manual and not self.went_home and not self.calibrating and not self.photo \
+                and ts > self.slaved_until - self.video_latency \
+                and ts - self.last_lock_end > self.fc.get("return_home_s", 10):
             self.ptz.go_home()
             self.went_home = True
 

@@ -123,6 +123,8 @@ class Mission:
                         self.ffmpeg, rtsp_url(c), os.path.join(self.data_dir, "buffer", c["id"]),
                         keep_s=int(cfg["record"]["max_s"] + cfg["record"]["pre_s"] + 120))
             self.daus.append(DAU(c, cfg, sid, sites[sid], self.sites_enu[sid], src, ptz, self))
+        from .pair import Pair
+        self.pair = Pair(self)          # two cameras: matched, linked, or splitting the sky
         self.thread = threading.Thread(target=self._loop, daemon=True, name="mission")
         self.say("SYS", f"UFO DAP mission control online. {len(self.daus)} DAU(s), "
                         f"ffmpeg {'OK' if self.ffmpeg else 'MISSING - recording disabled'}")
@@ -469,6 +471,7 @@ class Mission:
                     self.disk_free_gb = shutil.disk_usage(self.data_dir).free / 1e9
                 self._triangulate(t)
                 self._auto_cue(t)
+                self.pair.step(t)
                 self._triggers(t)
                 if self.recorder and t - last_air >= 1.0:
                     last_air = t
@@ -533,7 +536,7 @@ class Mission:
     def _auto_cue(self, t):
         """Hand an unidentified target to a DAU that is idle or busy with a known aircraft,
         so a second site can get a fix for triangulation."""
-        if not self.cfg["follow"].get("auto_cue", True) or len(self.daus) < 2:
+        if not self.cfg["follow"].get("auto_cue", True) or len(self.daus) < 2 or self.pair.active():
             return
         for src in self.daus:
             lk = src.lock
@@ -712,6 +715,25 @@ class Mission:
         cmd = c.get("cmd")
         cam = c.get("cam")
         d = self.dau(cam) if cam else None
+        if cmd == "pair_mode":
+            return self.pair.set_mode(c.get("value", "independent"))
+        if cmd == "match_cameras":
+            return self.pair.match()
+        if cmd in ("jog", "aim", "goto", "home", "stop", "set_home") and d and not c.get("_fanned"):
+            group = self.pair.fan_out(c)
+            if group:
+                # LINKED: the same move for both cameras (each to the same direction, at the same zoom)
+                r = None
+                for g in group:
+                    cg = dict(c, cam=g.id, _fanned=True)
+                    if cmd == "home" and g is not group[0]:
+                        cg = dict(cg, cmd="aim", az=group[0].ptz.home[0], el=group[0].ptz.home[1],
+                                  zoom=group[0].ptz.home[2])
+                    rr = self.command(cg)
+                    r = r or rr
+                return r if r is not None else {"ok": True}
+            if cmd == "set_home" and self.pair.mode == "split" and d in self.pair.cams[1:]:
+                self.pair.set_split_home(d)
         if cmd == "go_live":
             self.go_live()
         elif cmd == "standby":
@@ -1120,6 +1142,7 @@ class Mission:
             "disk_free_gb": round(self.disk_free_gb, 1),
             "cal": {k: c.summary() for k, c in self.cal.items()},
             "photo": {k: ph.summary() for k, ph in self.photos.items()},
+            "pair": self.pair.state(),
             "reports": self.reports[-12:],
             "notify": {"enabled": self.notifier.enabled, "sent": self.notifier.sent, "error": self.notifier.error},
             "adsb_detail": self.adsb.detail,
