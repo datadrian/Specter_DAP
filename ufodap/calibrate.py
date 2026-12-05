@@ -26,6 +26,30 @@ class CalError(Exception):
     pass
 
 
+def fit_angles(rows, y0, tilt_scale, tilt_offset):
+    """Fit ONVIF units to the camera's degree readout. rows: (raw x, raw y, pan deg, tilt deg).
+    Returns (pan_scale, pan_offset, tilt_scale, tilt_offset, worst pan error in deg).
+
+    Pan readings wrap at 360, so they are unwrapped along the raw axis (sorted by raw x), not in the order
+    they were taken, then every reading is moved by whole turns to sit nearest the fitted line."""
+    rx = np.array([r[0] for r in rows], float)
+    ry = np.array([r[1] for r in rows], float)
+    pan = np.array([r[2] for r in rows], float)
+    tilt = np.array([r[3] for r in rows], float)
+    sel = np.abs(ry - y0) < 0.02
+    x, p = rx[sel], pan[sel]
+    order = np.argsort(x)
+    pu = np.empty_like(p)
+    pu[order] = np.degrees(np.unwrap(np.radians(p[order])))
+    ps, po = np.polyfit(x, pu, 1)
+    for _ in range(2):                            # snap each reading to the nearest turn of the line, refit
+        pu = p + 360.0 * np.round((po + ps * x - p) / 360.0)
+        ps, po = np.polyfit(x, pu, 1)
+    pres = float(np.max(np.abs(po + ps * x - pu)))
+    ts, to = np.polyfit(ry, tilt, 1) if np.ptp(ry) > 0.05 else (tilt_scale, tilt_offset)
+    return float(ps), float(po), float(ts), float(to), pres
+
+
 class Calibrator(threading.Thread):
     def __init__(self, dau, mission, steps=("angles", "optics", "zoom", "speed")):
         super().__init__(daemon=True, name=f"cal-{dau.id}")
@@ -110,6 +134,8 @@ class Calibrator(threading.Thread):
             self.state, self.error = "failed", f"{type(e).__name__}: {e}"
             self.note(f"error: {e}", ok=False)
         finally:
+            if self.state != "done":
+                self.revert_trial()       # a run that did not finish must not leave its trial angle mapping live
             try:
                 self.ptz.stop()
                 self.goto(az0, el0, z0)
@@ -352,22 +378,22 @@ class Calibrator(threading.Thread):
             rx, ry, _ = self.ptz.raw
             rows.append((rx, ry, pan, tilt))
             self.note(f"  raw {rx:+.3f},{ry:+.3f} -> camera says pan {pan:.2f} tilt {tilt:.2f}")
-        rx = np.array([r[0] for r in rows]); ry = np.array([r[1] for r in rows])
-        pan = np.unwrap(np.radians([r[2] for r in rows])) * 180 / math.pi
-        tilt = np.array([r[3] for r in rows])
-        panrows = np.abs(ry - y0) < 0.02
-        ps, po = np.polyfit(rx[panrows], pan[panrows], 1)
-        ts, to = np.polyfit(ry, tilt, 1) if np.ptp(ry) > 0.05 else (self.p["tilt_scale"], self.p["tilt_offset"])
-        pres = float(np.max(np.abs(po + ps * rx[panrows] - pan[panrows])))
+        fit = fit_angles(rows, y0, self.p["tilt_scale"], self.p["tilt_offset"])
+        ps, po, ts, to, pres = fit
         self.result["angles"] = {"pan_offset": round(float(po) % 360, 3), "pan_scale": round(float(ps), 3),
                                  "tilt_offset": round(float(to), 3), "tilt_scale": round(float(ts), 3),
                                  "fit_error_deg": round(pres, 3), "points": len(rows)}
         self.note(f"angle fit: pan {ps:.2f} deg/unit, tilt {ts:.2f} deg/unit, worst error {pres:.2f} deg")
+        if pres > self.MAX_ANGLE_ERR or abs(ps) < 30:
+            del self.result["angles"]
+            raise CalError(f"the camera's angle readout did not fit a straight line (worst error {pres:.1f} deg); "
+                           "the angle mapping was left as it was")
         # use the new mapping for the rest of the run
         self._saved_angles = {k: self.p[k] for k in ("pan_offset", "pan_scale", "tilt_offset", "tilt_scale")}
         self.p.update({k: self.result["angles"][k] for k in self._saved_angles})
         self.settle()
 
+    MAX_ANGLE_ERR = 2.0   # deg: worst point off the fitted angle mapping before the fit is refused
     QUALITY = 5.0   # how many deviations the best fit must stand above the other candidates
     PW, PH = 640, 360
 

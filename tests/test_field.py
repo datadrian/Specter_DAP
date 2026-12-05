@@ -574,6 +574,33 @@ class DirectSweep(unittest.TestCase):
         self.assertTrue(np.isfinite(sc.row).all())
 
 
+class AngleFit(unittest.TestCase):
+    """Readings from the real Dahua on 2026-12-04: the old fit unwrapped them in the order taken, got
+    -3.04 deg/unit (170 deg worst error) and the camera could no longer pan to anything."""
+    ROWS = [(-0.6, 0.084, 288.00, 33.08), (-0.2, 0.084, 216.00, 33.08), (0.2, 0.084, 144.00, 33.08),
+            (0.6, 0.084, 72.00, 33.08), (-0.831, -0.066, 329.54, 40.95), (-0.831, 0.234, 329.54, 25.20),
+            (-0.831, 0.084, 329.58, 33.08)]
+
+    def test_wrapping_pan_readout_fits(self):
+        from ufodap.calibrate import fit_angles
+        ps, po, ts, to, err = fit_angles(self.ROWS, 0.084, -52.5, 37.5)
+        self.assertAlmostEqual(ps, -180.0, delta=0.2)
+        self.assertAlmostEqual(po % 360, 180.0, delta=0.2)
+        self.assertAlmostEqual(ts, -52.5, delta=0.1)
+        self.assertLess(err, 0.2)
+
+    def test_a_failed_run_leaves_the_angle_mapping_alone(self):
+        from ufodap import calibrate
+        p = {"pan_offset": 180.0, "pan_scale": -180.0, "tilt_offset": 35.675, "tilt_scale": -52.5}
+        before = dict(p)
+        cal = calibrate.Calibrator.__new__(calibrate.Calibrator)
+        cal.p = p
+        cal._saved_angles = dict(p)                     # a trial mapping was put live mid-run ...
+        p.update({"pan_offset": 137.4, "pan_scale": -3.04, "tilt_offset": 37.5})
+        cal.revert_trial()                              # ... and the run's failure path puts it back
+        self.assertEqual(p, before)
+
+
 class RfWaterfall(unittest.TestCase):
     """The engine keeps the waterfall whether or not a page is open, and a real receiver's survives a restart."""
 
