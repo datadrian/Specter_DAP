@@ -4,7 +4,7 @@ import math
 import cv2
 import numpy as np
 
-from . import geo
+from . import astro, geo
 from .recorder import utc_iso
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -80,17 +80,57 @@ def reticle(img, color=CYAN):
 SKYBLUE = (255, 205, 150)
 PLANET = (120, 215, 255)
 SAT = (255, 160, 200)
+CONST = (190, 140, 90)
 
 
-def sky(img, pose, objects):
-    """Label the catalogued sky in the picture: planets, bright stars, Moon, Sun and satellites.
-    Markers sit around the object, never on it, so the object itself stays visible."""
+def sky(img, pose, objects, stars=None, fix=None, label_all=False, figures=None):
+    """Label the catalogued sky in the picture: catalogue stars, planets, Moon, Sun and satellites.
+    `stars` is SkyID.project's result for this picture; `fix` the star-matched pointing offset, applied to the
+    other objects too; `label_all` names every star shown; `figures` are SkyID.figures' constellation lines. Markers sit around the object, never on it, so the object itself stays visible."""
     h, w = img.shape[:2]
     hfov = pose["hfov"]
     fp = geo.focal_px(w, hfov)
+    sx, sy = (fix["dx_deg"] * w / hfov, fix["dy_deg"] * w / hfov) if fix else (0.0, 0.0)
+    if figures:
+        segs, names = figures
+        for x1, y1, x2, y2 in segs:
+            L = math.hypot(x2 - x1, y2 - y1)
+            if L < 24:
+                continue                                    # too short to draw with a gap at each star
+            gx, gy = (x2 - x1) / L * 10, (y2 - y1) / L * 10  # stop 10 px short of each star
+            ok, p1, p2 = cv2.clipLine((0, 0, w, h), (int(x1 + gx), int(y1 + gy)), (int(x2 - gx), int(y2 - gy)))
+            if ok:
+                cv2.line(img, p1, p2, CONST, 1, cv2.LINE_AA)
+        for name, x, y in names:
+            if 36 <= y < h - 36:
+                (tw, _), _ = cv2.getTextSize(name.upper(), cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
+                text(img, name.upper(), (int(x - tw / 2), int(y)), 0.5, CONST)
+    if stars is not None and len(stars[0]):
+        idx, px, py, mag = stars[0], stars[1], stars[2], stars[3]
+        cat = astro.StarCatalog.get()
+        order = np.argsort(mag)
+        labelled = 0
+        for i in order:
+            x, y = int(px[i]), int(py[i])
+            if not (36 <= y < h - 36):
+                continue
+            r = int(max(5, 11 - 1.4 * max(0.0, mag[i])))           # brighter stars get a wider gap
+            col = SKYBLUE if mag[i] < 4.5 else DIM
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                cv2.line(img, (x + dx * r, y + dy * r), (x + dx * (r + 4), y + dy * (r + 4)), col, 1, cv2.LINE_AA)
+            k = int(idx[i])
+            named = bool(cat.rows[k]["name"])
+            if named or label_all or labelled < 25:
+                text(img, cat.label(k), (x + r + 3, y - r), 0.36 if named else 0.32, col)
+                labelled += 1
     for o in objects:
+        if o["kind"] == "star" and stars is not None:
+            continue
         p = geo.azel_to_pixel(o["az"], o["el"], w, h, pose["az"], pose["el"], hfov)
-        if p is None or not (0 <= p[0] < w and 36 <= p[1] < h - 36):
+        if p is None:
+            continue
+        p = (p[0] + sx, p[1] + sy)
+        if not (0 <= p[0] < w and 36 <= p[1] < h - 36):
             continue
         x, y = int(p[0]), int(p[1])
         k = o["kind"]
@@ -110,17 +150,46 @@ def sky(img, pose, objects):
             pts = np.array([[x, y - 10], [x + 10, y], [x, y + 10], [x - 10, y]])
             cv2.polylines(img, [pts], True, col, 1, cv2.LINE_AA)
             text(img, o["name"] + ("" if o.get("sunlit", True) else " (shadow)"), (x + 12, y - 8), 0.34, col)
+    if fix:
+        text(img, f"SKY FIT {fix['n']} stars  {fix['offset_deg']:.2f} deg", (10, h - 44), 0.38, SKYBLUE)
+
+
+def highlight(img, pose, hl, fix=None):
+    """Ring the object the operator just identified."""
+    h, w = img.shape[:2]
+    p = geo.azel_to_pixel(hl["az"], hl["el"], w, h, pose["az"], pose["el"], pose["hfov"])
+    if p is None:
+        return
+    if fix:
+        p = (p[0] + fix["dx_deg"] * w / pose["hfov"], p[1] + fix["dy_deg"] * w / pose["hfov"])
+    if not (0 <= p[0] < w and 0 <= p[1] < h):
+        return
+    x, y = int(p[0]), int(p[1])
+    cv2.circle(img, (x, y), 18, YELLOW, 2, cv2.LINE_AA)
+    text(img, hl["name"], (x + 22, y - 14), 0.5, YELLOW)
 
 
 def draw(img, dau, pose, ts, tracks, lock, aircraft, recording, mission_state):
     h, w = img.shape[:2]
     hfov = pose["hfov"]
     vfov = math.degrees(2 * math.atan(math.tan(math.radians(hfov) / 2) * h / w))
-    if getattr(dau, "sky_overlay", False):
+    fix = getattr(dau, "sky_fix", None)
+    show_all, show_const = getattr(dau, "sky_all", False), getattr(dau, "sky_const", False)
+    if getattr(dau, "sky_overlay", False) or show_all or show_const:
         try:
-            sky(img, pose, dau.mission.overlay_objects(dau, ts))
+            sid = getattr(dau.mission, "skyid", None)
+            stars = sid.project(dau, ts, pose, w, h) if sid and (dau.sky_overlay or show_all) else None
+            figs = sid.figures(dau, ts, pose, w, h) if sid and show_const else None
+            objs = dau.mission.overlay_objects(dau, ts) if dau.sky_overlay else []
+            sky(img, pose, objs, stars, fix if (dau.sky_overlay or show_all) else None, show_all, figs)
         except Exception:
             pass   # a catalogue problem must never stop the video
+    hl = getattr(dau, "highlight", None)
+    if hl and ts < getattr(dau, "highlight_until", 0):
+        try:
+            highlight(img, pose, hl, fix)
+        except Exception:
+            pass
     # Candidate tracks
     for tr in tracks:
         if lock and lock.source == "auto" and tr.misses == 0 and math.hypot(tr.x - lock.x, tr.y - lock.y) < 6:

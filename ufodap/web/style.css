@@ -420,3 +420,8 @@ a.gobtn { text-decoration: none; display: inline-flex; align-items: center; }
 #triPanel.single .tri { display: none; }
 #triPanel.single .opsbottom { grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr); }
 #triPanel:not(.single) #skyHint { display: none; }
+.cam .video .idcard { position: absolute; left: 8px; bottom: 8px; max-width: 46%; background: rgba(6, 14, 22, .9); border: 1px solid var(--cyan); padding: 7px 22px 7px 10px; border-radius: 3px; font: 11px/1.45 var(--mono); display: none; z-index: 5; cursor: default; }
+.cam .video .idcard .dim { color: rgba(255,255,255,.55); }
+.cam .video .idcard .alt { margin-top: 4px; padding-top: 4px; border-top: 1px solid rgba(255,255,255,.12); font-size: 10px; }
+.cam .video .idcard .foot { margin-top: 5px; font-size: 10px; }
+.cam .video .idcard .x { position: absolute; right: 6px; top: 2px; cursor: pointer; font-size: 14px; }

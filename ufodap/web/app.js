@@ -23,6 +23,28 @@ async function api(cmd, body = {}) {
   if (!j.ok) toast(j.error || "command failed");
   return j;
 }
+/** Click-to-identify: what is at this point of the picture (the SKY overlay must be on). */
+async function identify(el, cam, x, y) {
+  const r = await api("identify_at", { cam, x, y });
+  if (!r.ok) return;
+  const box = $(".video", el);
+  let card = $(".idcard", box);
+  if (!card) { card = document.createElement("div"); card.className = "idcard"; box.appendChild(card); }
+  const m = r.matches || [], top = m[0];
+  const sep = o => o.sep_arcmin < 1 ? "<1'" : `${fx(o.sep_arcmin, 0)}'`;
+  const row = o => o.kind === "star"
+    ? `<b>${esc(o.name)}</b>${o.proper ? ` <span class="dim">${esc(o.designations[0])}</span>` : ""}<br>
+       <span class="dim">${esc(o.constellation)} · mag ${fx(o.mag, 2)} · ${esc(o.designations.slice(-1)[0])} · ${sep(o)} away</span>`
+    : `<b>${esc(o.name)}</b> <span class="dim">${o.kind === "sat" ? "satellite" : o.kind}${o.mag != null ? " · mag " + fx(o.mag, 1) : ""} · ${sep(o)} away</span>`;
+  const p = r.point;
+  card.innerHTML = `<span class="x" title="Close">×</span>
+    ${top ? row(top) : `<b>Nothing catalogued here</b><br><span class="dim">No star brighter than mag ${r.faintest} within reach${r.dot ? ` (there is a ${r.dot.sigma}σ dot: possibly fainter, or not a star)` : ""}</span>`}
+    ${m.slice(1).map(o => `<div class="alt">${row(o)}</div>`).join("")}
+    <div class="dim foot">AZ ${fx(p.az, 2)}° EL ${fx(p.el, 2)}° · ${r.fix ? `matched to ${r.fix.n} stars, pointing off ${fx(r.fix.offset_deg, 2)}°` : "pointing not yet star-matched"}</div>`;
+  card.style.display = "block";
+  $(".x", card).onclick = e => { e.stopPropagation(); card.style.display = "none"; };
+  clearTimeout(card.h); card.h = setTimeout(() => card.style.display = "none", 20000);
+}
 function fit(c) {
   const dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
   if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) { c.width = Math.round(w * dpr); c.height = Math.round(h * dpr); }
@@ -195,7 +217,9 @@ function buildCams(daus) {
         <button class="btn" data-c="follow" title="Move the camera to keep the target centred">FOLLOW</button>
         <button class="btn" data-c="auto_zoom" title="Zoom in on a held target">AUTO-ZOOM</button>
         <button class="btn" data-c="debug" title="Show the detector's difference image">DIFF</button>
-        <button class="btn" data-c="sky" title="Label planets, bright stars, the Moon and satellites on the picture (positions from the catalogue and this camera's pointing)">SKY</button>
+        <button class="btn" data-c="sky" title="Label stars (9,000 to magnitude 6.5, matched to the dots in the picture), planets, the Moon and satellites. While on, click a dot to identify it; Shift+click designates a target">SKY</button>
+        <button class="btn" data-c="sky_const" title="Constellation stick figures and names, aligned to the stars in the picture">CONST</button>
+        <button class="btn" data-c="sky_all" title="Name every catalogued star in view (to magnitude 6.5, more as you zoom in), not just the named and brightest ones">ALL STARS</button>
         <span class="sep"></span>
         <button class="btn" data-v="night" title="Night view: black sky, stars and anything moving stand out (your screen only: detection and recordings use the normal picture)">NIGHT</button>
         <button class="btn" data-v="hq" title="Full resolution: the camera's own picture size instead of 1280×720 (more network and processing)">FULL RES</button>
@@ -269,6 +293,7 @@ function buildCams(daus) {
     img.onclick = ev => {
       const n = live(), g = geom();
       const x = (ev.clientX - g.r.left - g.ox) / g.s, y = (ev.clientY - g.r.top - g.oy) / g.s;
+      if (!n.manual && (n.sky || n.sky_all || n.sky_const) && !ev.shiftKey) return identify(el, d.id, x, y);   // sky labels on: click names, Shift+click designates
       if (!n.manual) return api("lock_at", { cam: d.id, x, y });
       if (dragged) { dragged = false; return; }
       const dpp = n.pose.hfov / g.W, c = Math.max(0.17, Math.cos(n.pose.el * Math.PI / 180));
@@ -278,7 +303,7 @@ function buildCams(daus) {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
       if (c === "star_check") return api(c, { cam: d.id }).then(r => r.ok && toast("Star check: the camera nudges and comes back (~20 s). The result goes to the log."));
-      if (["arm", "follow", "auto_zoom", "debug", "manual", "sky"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
+      if (["arm", "follow", "auto_zoom", "debug", "manual", "sky", "sky_all", "sky_const"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
     });
     const hold = (btn, payload) => {
@@ -330,7 +355,7 @@ function updateCams() {
     const set = (c, on) => $(`[data-c="${c}"]`, el).classList.toggle("on", on);
     set("manual", d.manual); el.classList.toggle("manual", !!d.manual);
     f("hint").textContent = d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
-    set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug); set("sky", !!d.sky);
+    set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug); set("sky", !!d.sky); set("sky_all", !!d.sky_all); set("sky_const", !!d.sky_const);
     const fl = $('[data-fo="lock"]', el);
     if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
     $('[data-c="release"]', el).disabled = !d.lock;

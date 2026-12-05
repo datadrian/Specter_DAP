@@ -96,6 +96,8 @@ class Mission:
         self.sky_cache = (0.0, [])
         self.overlay_cache = {}
         self.star_checks = {}
+        from .skyid import SkyID
+        self.skyid = SkyID(self)        # catalogue stars on the video, matched to the dots in the picture
         self.save_config = None     # set by the app: writes the settings file (not in rehearsal)
         self.notifier = Notifier(cfg)
         self.satcat = astro.SatCatalog(cfg, self.data_dir, a["lat"], a["lon"], a["alt_m"])
@@ -132,6 +134,7 @@ class Mission:
             d.source.start()
             d.start()
         self.thread.start()
+        self.skyid.start()
         threading.Thread(target=self._read_focus_modes, daemon=True, name="focus-mode").start()
 
     def _read_focus_modes(self):
@@ -156,7 +159,7 @@ class Mission:
             b.stop()
         for c in self.cal.values():
             c.cancel = True
-        for th in (self.adsb, self.rf, self.sensors, self.weather, self.satcat):
+        for th in (self.adsb, self.rf, self.sensors, self.weather, self.satcat, self.skyid):
             th.running = False
         self.adsb.close()
         self.rf.close()
@@ -745,6 +748,10 @@ class Mission:
             d.debug_view = bool(c.get("value", not d.debug_view))
         elif cmd == "sky":
             d.sky_overlay = bool(c.get("value", not d.sky_overlay))
+        elif cmd == "sky_all":
+            d.sky_all = bool(c.get("value", not d.sky_all))
+        elif cmd == "sky_const":
+            d.sky_const = bool(c.get("value", not d.sky_const))
         elif cmd == "release":
             d.release()
         elif cmd == "lock_at":
@@ -792,6 +799,16 @@ class Mission:
             return self.focus(d, c)
         elif cmd == "star_check":
             return self.star_check(d)
+        elif cmd == "identify_at":
+            t = time.time()
+            res = self.skyid.identify(d, float(c["x"]), float(c["y"]), t, self.overlay_objects(d, t))
+            top = res["matches"][0] if res["matches"] else None
+            if top:
+                d.highlight = {"az": top["az"], "el": top["el"], "name": top.get("label") or top["name"].upper()}
+            else:
+                d.highlight = {"az": res["point"]["az"], "el": res["point"]["el"], "name": "?"}
+            d.highlight_until = t + 8.0
+            return res
         elif cmd == "test_push":
             if not self.notifier.enabled:
                 return {"ok": False, "error": "set a push topic first"}
@@ -952,7 +969,7 @@ class Mission:
         cache = self.overlay_cache.get(d.site_id)
         if not cache or t - cache[0] > 1.0:
             objs = [{"name": o["name"].title(), "kind": o["kind"], "az": o["az"], "el": o["el"], "mag": o["mag"]}
-                    for o in astro.bright_objects(t, site["lat"], site["lon"], -1.0, 3.5)]
+                    for o in astro.bright_objects(t, site["lat"], site["lon"], -1.0, 3.5) if o["kind"] == "planet"]
             maz, mel, frac = astro.moon_azel(t, site["lat"], site["lon"], site["alt_m"])
             if mel > -1:
                 objs.append({"name": f"Moon {frac * 100:.0f}%", "kind": "moon", "az": maz, "el": mel, "mag": -10})

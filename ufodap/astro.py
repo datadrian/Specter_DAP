@@ -204,6 +204,142 @@ def ang_sep(az1, el1, az2, el2):
     return math.degrees(math.acos(max(-1.0, min(1.0, c))))
 
 
+CONSTELLATIONS = {
+    "And": "Andromeda", "Ant": "Antlia", "Aps": "Apus", "Aqr": "Aquarius", "Aql": "Aquila", "Ara": "Ara",
+    "Ari": "Aries", "Aur": "Auriga", "Boo": "Bootes", "Cae": "Caelum", "Cam": "Camelopardalis", "Cnc": "Cancer",
+    "CVn": "Canes Venatici", "CMa": "Canis Major", "CMi": "Canis Minor", "Cap": "Capricornus", "Car": "Carina",
+    "Cas": "Cassiopeia", "Cen": "Centaurus", "Cep": "Cepheus", "Cet": "Cetus", "Cha": "Chamaeleon",
+    "Cir": "Circinus", "Col": "Columba", "Com": "Coma Berenices", "CrA": "Corona Australis",
+    "CrB": "Corona Borealis", "Crv": "Corvus", "Crt": "Crater", "Cru": "Crux", "Cyg": "Cygnus",
+    "Del": "Delphinus", "Dor": "Dorado", "Dra": "Draco", "Equ": "Equuleus", "Eri": "Eridanus", "For": "Fornax",
+    "Gem": "Gemini", "Gru": "Grus", "Her": "Hercules", "Hor": "Horologium", "Hya": "Hydra", "Hyi": "Hydrus",
+    "Ind": "Indus", "Lac": "Lacerta", "Leo": "Leo", "LMi": "Leo Minor", "Lep": "Lepus", "Lib": "Libra",
+    "Lup": "Lupus", "Lyn": "Lynx", "Lyr": "Lyra", "Men": "Mensa", "Mic": "Microscopium", "Mon": "Monoceros",
+    "Mus": "Musca", "Nor": "Norma", "Oct": "Octans", "Oph": "Ophiuchus", "Ori": "Orion", "Pav": "Pavo",
+    "Peg": "Pegasus", "Per": "Perseus", "Phe": "Phoenix", "Pic": "Pictor", "Psc": "Pisces",
+    "PsA": "Piscis Austrinus", "Pup": "Puppis", "Pyx": "Pyxis", "Ret": "Reticulum", "Sge": "Sagitta",
+    "Sgr": "Sagittarius", "Sco": "Scorpius", "Scl": "Sculptor", "Sct": "Scutum", "Ser": "Serpens",
+    "Sex": "Sextans", "Tau": "Taurus", "Tel": "Telescopium", "Tri": "Triangulum", "TrA": "Triangulum Australe",
+    "Tuc": "Tucana", "UMa": "Ursa Major", "UMi": "Ursa Minor", "Vel": "Vela", "Vir": "Virgo", "Vol": "Volans",
+    "Vul": "Vulpecula",
+}
+GREEK = {"Alp": "α", "Bet": "β", "Gam": "γ", "Del": "δ", "Eps": "ε", "Zet": "ζ", "Eta": "η", "The": "θ", "Iot": "ι",
+         "Kap": "κ", "Lam": "λ", "Mu": "μ", "Nu": "ν", "Xi": "ξ", "Omi": "ο", "Pi": "π", "Rho": "ρ", "Sig": "σ",
+         "Tau": "τ", "Ups": "υ", "Phi": "φ", "Chi": "χ", "Psi": "ψ", "Ome": "ω"}
+SUPER = {"1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵"}
+
+
+def _precession_matrix(t):
+    """J2000 -> mean equator and equinox of date (IAU 1976). Rotates unit vectors; fine at the pole too."""
+    T = days_j2000(t) / 36525.0
+    zeta = (2306.2181 * T + 0.30188 * T * T) / 3600 * D2R
+    z = (2306.2181 * T + 1.09468 * T * T) / 3600 * D2R
+    th = (2004.3109 * T - 0.42665 * T * T) / 3600 * D2R
+    cz, sz, cZ, sZ, ct, st = math.cos(zeta), math.sin(zeta), math.cos(z), math.sin(z), math.cos(th), math.sin(th)
+    return np.array([[cZ * ct * cz - sZ * sz, -cZ * ct * sz - sZ * cz, -cZ * st],
+                     [sZ * ct * cz + cZ * sz, -sZ * ct * sz + cZ * cz, -sZ * st],
+                     [st * cz, -st * sz, ct]])
+
+
+def radec_j2000_to_azel(ra, dec, t, lat, lon):
+    """J2000 RA/Dec arrays (deg) -> apparent az/el at time t for a site: precession, then refraction."""
+    r, d = np.radians(ra), np.radians(dec)
+    v = np.stack([np.cos(d) * np.cos(r), np.cos(d) * np.sin(r), np.sin(d)])
+    v = _precession_matrix(t) @ v
+    ra = np.degrees(np.arctan2(v[1], v[0]))
+    dec = np.degrees(np.arcsin(np.clip(v[2], -1, 1)))
+    ha = np.radians((gmst_deg(t) + lon - ra) % 360.0)
+    dr, la = np.radians(dec), math.radians(lat)
+    el = np.degrees(np.arcsin(np.clip(math.sin(la) * np.sin(dr) + math.cos(la) * np.cos(dr) * np.cos(ha), -1, 1)))
+    az = np.degrees(np.arctan2(-np.sin(ha) * np.cos(dr),
+                               np.sin(dr) * math.cos(la) - np.cos(dr) * math.sin(la) * np.cos(ha))) % 360.0
+    e = np.maximum(el, -1.0)
+    el = el + np.where(el > -1, 1.0 / np.tan(np.radians(e + 7.31 / (e + 4.4))) / 60.0, 0.0)
+    return az, el
+
+
+class StarCatalog:
+    """The Yale Bright Star Catalogue (9,096 stars, nearly all of them to V 6.5), from ufodap/catalog/bsc5.csv."""
+
+    PATH = os.path.join(os.path.dirname(__file__), "catalog", "bsc5.csv")
+    _shared = None
+
+    @classmethod
+    def get(cls):
+        if cls._shared is None:
+            cls._shared = cls(cls.PATH)
+        return cls._shared
+
+    def __init__(self, path):
+        import csv
+        with open(path, encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        self.rows = rows
+        self.ra = np.array([float(r["ra"]) for r in rows])
+        self.dec = np.array([float(r["dec"]) for r in rows])
+        self.mag = np.array([float(r["vmag"]) for r in rows])
+        self.pmra = np.array([float(r["pmra"]) for r in rows])      # arcsec/yr of RA (great circle in BSC5)
+        self.pmdec = np.array([float(r["pmdec"]) for r in rows])
+
+        self.hr_index = {int(r["hr"]): k for k, r in enumerate(rows)}
+        self.segments = np.zeros((0, 2), int)            # constellation stick figures, catalogue index pairs
+        self.seg_con = []
+        self.con_names = []                              # (abbr, name, ra, dec) label positions
+        cpath = os.path.join(os.path.dirname(path), "constellations.csv")
+        if os.path.exists(cpath):
+            with open(cpath, encoding="utf-8") as fh:
+                segs = [(r["con"], self.hr_index.get(int(r["hr1"])), self.hr_index.get(int(r["hr2"])))
+                        for r in csv.DictReader(fh)]
+            segs = [x for x in segs if x[1] is not None and x[2] is not None]
+            self.segments = np.array([[x[1], x[2]] for x in segs], int).reshape(-1, 2)
+            self.seg_con = [x[0] for x in segs]
+        npath = os.path.join(os.path.dirname(path), "constellation_names.csv")
+        if os.path.exists(npath):
+            with open(npath, encoding="utf-8") as fh:
+                self.con_names = [(r["con"], r["name"], float(r["ra"]), float(r["dec"])) for r in csv.DictReader(fh)]
+
+    def azel(self, t, lat, lon, max_mag=6.5):
+        """(index, az, el) arrays of the catalogue stars at time t for a site, refraction included."""
+        i = np.nonzero(self.mag <= max_mag)[0]
+        yrs = days_j2000(t) / 365.25
+        dec = self.dec[i] + self.pmdec[i] * yrs / 3600
+        ra = self.ra[i] + self.pmra[i] * yrs / 3600 / np.maximum(0.01, np.cos(np.radians(dec)))
+        az, el = radec_j2000_to_azel(ra, dec, t, lat, lon)
+        return i, az, el
+
+    def names_azel(self, t, lat, lon):
+        """(abbr, name, az, el) for each constellation's label position."""
+        if not self.con_names:
+            return []
+        az, el = radec_j2000_to_azel(np.array([c[2] for c in self.con_names]),
+                                     np.array([c[3] for c in self.con_names]), t, lat, lon)
+        return [(c[0], c[1], float(x), float(y)) for c, x, y in zip(self.con_names, az, el)]
+
+    def label(self, k):
+        """Short ASCII label for the video: the proper name, else the Bayer or Flamsteed designation."""
+        r = self.rows[k]
+        if r["name"]:
+            return r["name"]
+        if r["bayer"]:
+            return f"{r['bayer']}{r['comp']} {r['con']}"
+        if r["flam"]:
+            return f"{r['flam']} {r['con']}"
+        return f"HR {r['hr']}"
+
+    def describe(self, k):
+        """Everything worth saying about one star, for the identify card."""
+        r = self.rows[k]
+        desig = []
+        if r["bayer"]:
+            desig.append(f"{GREEK.get(r['bayer'], r['bayer'])}{SUPER.get(r['comp'], '')} {r['con']}")
+        if r["flam"]:
+            desig.append(f"{r['flam']} {r['con']}")
+        desig.append(f"HR {r['hr']}")
+        return {"name": r["name"] or desig[0], "proper": r["name"], "designations": desig,
+                "constellation": CONSTELLATIONS.get(r["con"], r["con"]), "mag": float(r["vmag"]),
+                "ra": float(r["ra"]), "dec": float(r["dec"])}
+
+
 def match_bright(az, el, t, lat, lon, max_deg=0.8):
     best = None
     for o in bright_objects(t, lat, lon, min_el=0.0):

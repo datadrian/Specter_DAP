@@ -52,7 +52,7 @@ an update never overwrites them.
 
 | | |
 |---|---|
-| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera, autofocus and manual focus), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. Per camera: **NIGHT** (black sky, distinct stars; display only), **FULL RES** (the camera's own resolution, up to 4K), **SKY** (labels planets, bright stars, the Moon and satellites on the video), **STAR CHECK** (nudges the camera to tell stars from hot pixels and grain, then sets the night view's black point so at least 4 in 5 dots shown are stars, and masks the hot pixels) and fullscreen. |
+| **OPS** | Live video from both DAUs with tracking overlay, camera controls (auto-detect, follow, auto-zoom, jog, home, cue the other camera, autofocus and manual focus), target analysis with rule-outs, triangulation, tactical map, event log. Click the video to designate a target. Per camera: **NIGHT** (black sky, distinct stars; display only), **FULL RES** (the camera's own resolution, up to 4K), **SKY** (labels stars from the 9,096-star Yale Bright Star Catalogue, planets, the Moon and satellites on the video; the labels are matched to the dots really in the picture, which corrects the head's pointing error; with SKY on, click a dot to identify it, Shift+click to designate a target), **CONST** (constellation lines and names), **ALL STARS** (names every catalogued star in view, not just the named and brightest), **STAR CHECK** (nudges the camera to tell stars from hot pixels and grain, then sets the night view's black point so at least 4 in 5 dots shown are stars, and masks the hot pixels) and fullscreen. |
 | **SENSORS** | RF spectrum with a waterfall kept by the engine (it fills in even with no page open, and survives restarts), sky dome (sun, moon, named stars and planets, satellites, aircraft, camera pointing), ADS-B air-traffic table, environmental sensor package, weather. |
 | **EVENTS** | Recorded events: playback of the annotated, path and raw videos, targets, triangulation, files. Data-submission packager. |
 | **SETUP** | Cameras and sites, live tuning of detection, tracking, follow, recording and sensor triggers, and the simulation director. |
@@ -110,7 +110,7 @@ The setup wizard (SETUP → RUN SETUP WIZARD) covers all of it:
 * **Aircraft (ADS-B)**: `receiver` (a second RTL-SDR dongle, decoded by the built-in Mode S decoder in `modes.py`), `online`
   (adsb.lol with airplanes.live as backup — free, no API key, position rounded to ~1 km), `hybrid`, `sim` or `off`.
 * **RF**: a wideband sweep on its own dongle (`rf.device_index`), straight through `rtlsdr.dll` in `tools/` — no rtl_power needed.
-* **Sky catalogue**: bright stars, planets and the Moon are named offline; satellites need
+* **Sky catalogue**: stars (Yale BSC5, to magnitude 6.5), constellations, planets and the Moon are named offline (sources in `ufodap/catalog/CREDITS.md`); satellites need
   `pip install sgp4` and download public orbital elements from CelesTrak once a day.
 * **Sensor package**: `serial` — the device sends one JSON object per line.
 * **Weather**: `open-meteo` sends site A's coordinates to api.open-meteo.com.

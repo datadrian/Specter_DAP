@@ -896,8 +896,7 @@ class NightViewSteady(unittest.TestCase):
 
 
 class SkyOverlay(unittest.TestCase):
-    def test_planets_and_stars_are_labelled_where_they_are(self):
-        from ufodap import hud
+    def test_planets_moon_and_satellites_come_from_the_overlay_list(self):
         from ufodap.mission import Mission
         m = Mission.__new__(Mission)
         m.cfg = config.load(None)
@@ -912,17 +911,100 @@ class SkyOverlay(unittest.TestCase):
         class D:
             site_id = "A"
         objs = m.overlay_objects(D(), 1001.0)
-        kinds = {o["kind"] for o in objs}
-        self.assertIn("star", kinds)
+        self.assertNotIn("star", {o["kind"] for o in objs})      # stars come from the full catalogue now
         sat = next(o for o in objs if o["kind"] == "sat")
         self.assertAlmostEqual(sat["az"], 101.0)                 # moved on to frame time
         self.assertAlmostEqual(sat["el"], 40.5)
-        star = next(o for o in objs if o["kind"] == "star" and o["el"] > 10)
-        pose = {"az": star["az"], "el": star["el"], "hfov": 20.0}
-        img = np.zeros((720, 1280, 3), np.uint8)
-        hud.sky(img, pose, [star])
-        self.assertEqual(int(img[355:366, 635:646].max()), 0)  # the star itself is left clear ...
-        self.assertGreater(int(img[340:380, 620:700].max()), 100)   # ... with a marker and a name around it
+
+
+class StarIdentify(unittest.TestCase):
+    """Catalogue stars on the picture, matched to the dots really there, and click-to-identify."""
+    T = 1796428800.0                                             # 2026-12-05 00:00 UTC
+
+    def setUp(self):
+        from ufodap.skyid import SkyID
+
+        class M:
+            running = True
+            daus = []
+        self.m = M()
+        self.m.cfg = config.load(None)
+        self.sid = SkyID(self.m)
+        cat = self.sid.cat
+        s = self.m.cfg["sites"]["A"]
+        k = cat.hr_index[2061]                                   # Betelgeuse
+        best = None
+        for hour in range(24):                                   # the hour that night it stands highest at site A
+            t = 1796428800.0 + hour * 3600.0
+            _, az, el = cat.azel(t, s["lat"], s["lon"], max_mag=99.0)
+            if best is None or el[k] > best[2][k]:
+                best = (t, az, el)
+        self.T, az, el = best
+        self.k, self.az, self.el = k, float(az[k]), float(el[k])
+
+        class D:
+            site_id = "A"
+            cam = {}
+            W, H = 1280, 720
+            sky_fix = None
+            last_gray = None
+        self.d = D()
+        self.d.pose = {"az": self.az + 2.0, "el": self.el + 1.0, "hfov": 20.0, "zoom": 3.0}
+
+    def picture(self, err_az=0.0, err_el=0.0):
+        """Draw the catalogue stars where a camera whose reported pointing is off by (err_az, err_el) sees them."""
+        d = self.d
+        true = dict(d.pose, az=d.pose["az"] + err_az, el=d.pose["el"] + err_el)
+        idx, x, y, mag, _, _ = self.sid.project(d, self.T, true, d.W, d.H, max_mag=5.5, fix=False)
+        rng = np.random.default_rng(1)
+        img = rng.normal(30, 2.0, (d.H, d.W)).astype(np.float32)
+        for xx, yy, mm in zip(x, y, mag):
+            cv2.circle(img, (int(round(xx)), int(round(yy))), 1, float(min(255, 30 + 200 * 10 ** (-0.25 * mm))), -1)
+        return np.clip(img, 0, 255).astype(np.uint8)
+
+    def test_fit_recovers_the_pointing_error(self):
+        self.assertGreater(self.el, 5, "Betelgeuse should be up for this test")
+        g = self.picture(err_az=0.3, err_el=-0.2)
+        f = self.sid.fit(self.d, g, self.d.pose, self.T)
+        self.assertIsNotNone(f)
+        self.assertGreaterEqual(f["n"], 6)
+        px = 20.0 / 1280
+        # the sky appears shifted against the pointing error: a camera aimed low sees the stars higher (smaller y)
+        self.assertAlmostEqual(f["dx_deg"], -0.3 * math.cos(math.radians(self.d.pose["el"])), delta=3 * px + 0.02)
+        self.assertAlmostEqual(f["dy_deg"], -0.2, delta=3 * px + 0.02)
+
+    def test_click_names_the_star_after_the_fit(self):
+        g = self.picture(err_az=0.3, err_el=-0.2)
+        self.sid.fit(self.d, g, self.d.pose, self.T)
+        self.d.last_gray = g.astype(np.float32)
+        idx, x, y, *_ = self.sid.project(self.d, self.T, self.d.pose, 1280, 720, max_mag=1.0)
+        j = list(idx).index(self.k)
+        r = self.sid.identify(self.d, float(x[j]) + 4, float(y[j]) - 3, self.T)   # a slightly sloppy click
+        self.assertEqual(r["matches"][0]["name"], "Betelgeuse")
+        self.assertIn("Orion", r["matches"][0]["constellation"])
+        self.assertLess(r["matches"][0]["sep_arcmin"], 3.0)
+        self.assertLess(abs(r["point"]["az"] - self.az), 0.1)    # the answer is in true sky angles
+
+    def test_constellation_figures(self):
+        cat = self.sid.cat
+        self.assertGreater(len(cat.segments), 600)
+        self.assertEqual(len(set(cat.seg_con)), 88)
+        self.d.pose = {"az": self.az, "el": self.el, "hfov": 40.0, "zoom": 1.0}
+        segs, names = self.sid.figures(self.d, self.T, self.d.pose, 1280, 720)
+        self.assertGreater(len(segs), 5)
+        self.assertIn("Orion", [n for n, _, _ in names])
+
+    def test_hud_draws_stars_lines_and_labels(self):
+        from ufodap import hud
+        self.d.pose = {"az": self.az, "el": self.el, "hfov": 40.0, "zoom": 1.0}
+        stars = self.sid.project(self.d, self.T, self.d.pose, 1280, 720)
+        figs = self.sid.figures(self.d, self.T, self.d.pose, 1280, 720)
+        few = np.zeros((720, 1280, 3), np.uint8)
+        hud.sky(few, self.d.pose, [], stars)
+        every = np.zeros((720, 1280, 3), np.uint8)
+        hud.sky(every, self.d.pose, [], stars, label_all=True, figures=figs)
+        self.assertGreater(int((every > 0).sum()), int((few > 0).sum()) * 1.3)
+        self.assertEqual(int(every[356:365, 636:645].max()), 0)  # Betelgeuse itself is left clear
 
 
 class RfWaterfall(unittest.TestCase):

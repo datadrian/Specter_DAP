@@ -33,6 +33,8 @@ class DAU(threading.Thread):
         self.auto_zoom = cfg["follow"].get("auto_zoom", True)
         self.debug_view = False
         self.sky_overlay = False         # label planets, stars, Moon and satellites on the video
+        self.sky_all = False             # label every catalogue star in view, not just named and bright ones
+        self.sky_const = False           # constellation stick figures and names
         self.tap = None                  # a star check collecting frames
         self.lock = None
         self.pending_lock = None
@@ -465,7 +467,7 @@ class DAU(threading.Thread):
             "calibrating": self.calibrating, "calibrated": self.cam["ptz"].get("calibrated_utc"),
             "track_err": self.track_err if lk else None,
             "manual": self.manual, "max_zoom": float(self.cam["ptz"].get("max_zoom", 25.0)),
-            "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view, "sky": self.sky_overlay,
+            "armed": self.armed, "follow": self.follow, "auto_zoom": self.auto_zoom, "debug": self.debug_view, "sky": self.sky_overlay, "sky_all": self.sky_all, "sky_const": self.sky_const,
             "focus_locked": getattr(self, "focus_locked", None),
             "mode": self.mode_label(),
             "candidates": len(self.tracks), "confirmed": sum(1 for t in self.tracks if t.confirmed),
