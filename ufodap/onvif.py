@@ -159,8 +159,13 @@ class OnvifPTZ:
         self.poll_ms = 0.0
         self.errors = 0
         self.running = True
+        # Position polls run on their own thread and connection: queued behind move commands (each takes ~170 ms
+        # while the head moves) they fell to ~2.5 a second just when the pose changes fastest.
+        self.poll_client = OnvifClient(r["host"], o["port"], r["user"], r["password"])
         self.thread = threading.Thread(target=self._loop, daemon=True, name="onvif-ptz")
         self.thread.start()
+        self.poll_thread = threading.Thread(target=self._poll_loop, daemon=True, name="onvif-pose")
+        self.poll_thread.start()
 
     # ------------------------------------------------------------ mapping
     def raw_to_deg(self, x, y, z):
@@ -193,7 +198,7 @@ class OnvifPTZ:
 
     def _poll(self):
         t0 = time.time()
-        x, y, z, moving = self.client.ptz_status(self.profile)
+        x, y, z, moving = self.poll_client.ptz_status(self.profile)
         t1 = time.time()
         az, el, zf = self.raw_to_deg(x, y, z)
         with self.lock:
@@ -203,7 +208,6 @@ class OnvifPTZ:
             self.hist.append((self.t_status, az, el, zf))
 
     def _loop(self):
-        next_poll = 0.0
         while self.running:
             try:
                 if not self.ok:
@@ -228,16 +232,30 @@ class OnvifPTZ:
                 elif not nonzero and any(abs(v) > 1e-3 for v in self.sent):
                     self.client.stop(self.profile)
                     self.sent, self.sent_t = (0.0, 0.0, 0.0), now
-                active = nonzero or self.moving
-                if now >= next_poll:
-                    self._poll()
-                    next_poll = now + (0.1 if active else 0.5)
                 time.sleep(0.04)
             except Exception as e:  # network errors: report and retry
                 self.ok, self.error = False, str(e)[:160]
                 self.errors += 1
                 log.warning("ONVIF error: %s", self.error)
                 time.sleep(2)
+
+    def _poll_loop(self):
+        """Read the head's position: ~10 a second while it moves or was just told to, twice a second at rest."""
+        while self.running:
+            if not self.ok or not self.profile:
+                time.sleep(0.2)
+                continue
+            try:
+                t0 = time.time()
+                self._poll()
+                with self.lock:
+                    active = (self.moving or time.time() - self.last_cmd_t < 1.5
+                              or any(abs(v) > 1e-3 for v in self.sent))
+                time.sleep(max(0.02, (0.1 if active else 0.5) - (time.time() - t0)))
+            except Exception as e:
+                self.errors += 1
+                log.warning("ONVIF status error: %s", str(e)[:160])
+                time.sleep(1.0)
 
     # ------------------------------------------------------------ interface
     def status(self, now=None):
@@ -253,14 +271,14 @@ class OnvifPTZ:
                         f = max(0.0, min(1.0, (now - t0) / max(1e-6, t1 - t0)))
                         az, el, zf = a0 + geo.wrap180(a1 - a0) * f, e0 + (e1 - e0) * f, z0 + (z1 - z0) * f
                         break
-                dt = 0.0
-            else:
-                # Extrapolate with the commanded rate since the last status poll.
-                dt = min(0.25, max(0.0, now - self.t_status))
-            if dt and now < self.want_until:
-                vx, vy, _ = self.want
-                az += self._v_to_rate(vx, "pan") * dt
-                el += self._v_to_rate(vy, "tilt") * dt
+            elif len(h) >= 2 and 0 < h[-1][0] - h[-2][0] < 0.6:
+                # Newer than the last poll: carry on at the speed the head was last seen moving. Not the
+                # commanded speed: the head starts ~0.5 s after a command and coasts ~0.5 s after a stop, so
+                # the command ran ahead of the readout and the pose jumped, then snapped back at the next poll.
+                dt = min(0.25, max(0.0, now - h[-1][0]))
+                span = h[-1][0] - h[-2][0]
+                az += geo.wrap180(h[-1][1] - h[-2][1]) / span * dt
+                el += (h[-1][2] - h[-2][2]) / span * dt
             return {"az": az % 360.0, "el": el, "zoom": zf, "hfov": geo.hfov_from_cfg(self.p, zf),
                     "moving": self.moving or time.time() - self.last_cmd_t < 0.6,
                     "cmd_active": time.time() - self.last_cmd_t < 0.6, "ok": self.ok, "raw": self.raw,

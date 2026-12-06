@@ -142,6 +142,9 @@ Results go to `data/photos/<date>/<time>_<mode>/`: `deep.png` (16-bit), `deep.jp
 | `system_config.json`, `event.json` | configuration in force (password redacted), summary |
 
 Folder tags: `SHARPTURN`, `TRI`, `ADSB`, `UNID`, `SIM`.
+A sharp turn is a change of heading of 50 degrees or more between 0.6 s windows of the track. Each window is
+averaged, a leg only counts when it moved clearly more than the fixes scatter, and nothing is compared across
+a gap where the tracker lost the target, so a faint plane's jitter is not reported as turns.
 
 ## Going to real hardware
 
@@ -174,6 +177,8 @@ by simulated data. **START REHEARSAL** swaps in the simulator without touching t
 
 Other tools: alert tones and spoken callouts, night (red) mode, a wall display for a second screen
 (`/?wall=1`), event thumbnails, a session report written at END SESSION, and DOWNLOAD DIAGNOSTICS.
+A live session survives a restart of the program (an update, a crash, a settings change): started again
+within 30 minutes, it goes live again with the same session and its events.
 Live video is served on the main port + 1 (8041) so it never starves commands.
 
 ## Tests

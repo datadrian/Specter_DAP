@@ -163,34 +163,71 @@ def find_sharp_turns(history, min_deg=50.0, window_s=0.6, min_move_deg=0.05):
 
     The track is resampled every window_s; a turn is reported where the heading of
     consecutive segments differs by more than min_deg. Returns [(t, az, el, angle)].
+
+    Each window's position is the mean of the measurements in it, so one jittery fix cannot fake a turn, and a
+    leg only counts when it moved clearly more than that window's own scatter. Windows are consecutive in
+    time: across a gap in the measurements (the tracker coasting) nothing is compared, because the position
+    after a gap carries the head's and the video's timing error, not the target's heading.
     """
     if len(history) < 6:
         return []
-    out, samples = [], []
-    next_t = history[0][0]
-    for h in history:
-        if h[0] >= next_t:
-            samples.append(h)
-            next_t = h[0] + window_s
-    if len(samples) < 3:
-        return []
-    ref_az, ref_el = samples[0][1], samples[0][2]
+    ref_az, ref_el = history[0][1], history[0][2]
     cos_el = math.cos(math.radians(ref_el))
-    pts = [(s[0], wrap180(s[1] - ref_az) * cos_el, s[2] - ref_el, s[1], s[2]) for s in samples]
-    heads = []
-    for a, b in zip(pts, pts[1:]):
-        dx, dy = b[1] - a[1], b[2] - a[2]
-        if math.hypot(dx, dy) < min_move_deg:
-            heads.append(None)
-        else:
-            heads.append(math.degrees(math.atan2(dy, dx)))
-    for i in range(1, len(heads)):
-        if heads[i] is None or heads[i - 1] is None:
+    wins, cur, t_win = [], [], history[0][0]
+    for h in history:
+        while h[0] >= t_win + window_s:
+            wins.append((t_win, cur))
+            cur, t_win = [], t_win + window_s
+        cur.append(h)
+    wins.append((t_win, cur))
+    pts, scat = [], []   # per window: [t, x, y, n, per-fix scatter or None, az, el], or None when it has no fixes
+    for t0, w in wins:
+        if not w:
+            pts.append(None)
             continue
-        turn = abs(wrap180(heads[i] - heads[i - 1]))
-        if turn >= min_deg:
+        x = np.array([wrap180(h[1] - ref_az) * cos_el for h in w])
+        y = np.array([h[2] - ref_el for h in w])
+        tt = np.array([h[0] for h in w])
+        sp = None
+        if len(w) >= 4 and np.ptp(tt) > 0:   # scatter of the fixes about straight-line motion within the window
+            rx = x - np.polyval(np.polyfit(tt, x, 1), tt)
+            ry = y - np.polyval(np.polyfit(tt, y, 1), tt)
+            sp = math.sqrt(float(np.sum(rx ** 2 + ry ** 2)) / (len(w) - 2))
+            scat.append(sp)
+        mid = len(w) // 2
+        pts.append([float(np.mean(tt)), float(np.mean(x)), float(np.mean(y)), len(w), sp, w[mid][1], w[mid][2]])
+    typical = float(np.median(scat)) if scat else min_move_deg
+    for p in pts:   # uncertainty of the window's mean position
+        if p is not None:
+            p[4] = max(p[4] if p[4] is not None else typical, typical) / math.sqrt(p[3])
+
+    def heading(a, b):
+        if a is None or b is None:
+            return None
+        dx, dy = b[1] - a[1], b[2] - a[2]
+        need = max(min_move_deg, 4.0 * math.hypot(a[4], b[4]))
+        return math.degrees(math.atan2(dy, dx)) if math.hypot(dx, dy) >= need else None
+
+    out = []
+    for i in range(1, len(pts) - 1):
+        # The legs into and out of window i; when the corner falls inside a window, averaging rounds it off,
+        # so the legs on either side of that window are compared as well.
+        best = None
+        h0, h1 = heading(pts[i - 1], pts[i]), heading(pts[i], pts[i + 1])
+        if h0 is not None and h1 is not None:
+            best = abs(wrap180(h1 - h0))
+        if i + 2 < len(pts):
+            h0, h1 = heading(pts[i - 1], pts[i]), heading(pts[i + 1], pts[i + 2])
+            if h0 is not None and h1 is not None:
+                t2 = abs(wrap180(h1 - h0))
+                best = t2 if best is None else max(best, t2)
+        if best is not None and best >= min_deg:
             p = pts[i]
-            out.append((p[0], p[3], p[4], turn))
+            if out and p[0] - out[-1][0] < 1.5 * window_s:   # one corner, found twice
+                if best > out[-1][3]:
+                    out[-1] = (p[0], p[5], p[6], best)
+                continue
+            out.append((p[0], p[5], p[6], best))
     return out
 
 

@@ -1450,3 +1450,123 @@ class AircraftByMotion(unittest.TestCase):
         self.assertEqual(est["planes"], 2)
         self.assertAlmostEqual(est["d_el"], 2.6, delta=0.1)
         self.assertAlmostEqual(est["d_az"], -0.4, delta=0.15)
+
+
+class PoseBetweenPolls(unittest.TestCase):
+    """Past the newest position reading the head is carried on at the speed it was last seen moving. It used
+    to be carried on at the commanded speed, but the head starts ~0.5 s after a command, so the pose ran ahead
+    and snapped back at the next poll."""
+
+    def _ptz(self):
+        from collections import deque
+        import threading
+        from ufodap.onvif import OnvifPTZ
+        o = OnvifPTZ.__new__(OnvifPTZ)
+        o.p = {"hfov_wide_deg": 54.0, "max_pan_dps": 100.0, "max_tilt_dps": 40.0}
+        o.max_zoom, o.hfov_wide = 25.0, 54.0
+        o.lock, o.hist, o.ok, o.raw, o.moving = threading.Lock(), deque(maxlen=120), True, (0, 0, 0), False
+        o.last_cmd_t, o.want, o.want_until = 0.0, (0.0, 0.0, 0.0), 0.0
+        return o
+
+    def test_a_fresh_command_does_not_move_a_head_that_has_not_started(self):
+        o = self._ptz()
+        now = time.time()
+        o.hist.extend([(now - 0.3, 200.0, 30.0, 1.0), (now - 0.1, 200.0, 30.0, 1.0)])
+        o.az, o.el, o.zoom, o.t_status = 200.0, 30.0, 1.0, now - 0.1
+        o.want, o.want_until, o.last_cmd_t = (0.5, 0.0, 0.0), now + 0.5, now   # just told to pan at 50 deg/s
+        self.assertAlmostEqual(o.status(now)["az"], 200.0, places=6)
+
+    def test_a_moving_head_is_carried_on_at_its_measured_speed(self):
+        o = self._ptz()
+        now = time.time()
+        o.hist.extend([(now - 0.3, 200.0, 30.0, 1.0), (now - 0.1, 200.4, 30.0, 1.0)])   # 2 deg/s
+        o.az, o.el, o.zoom, o.t_status = 200.4, 30.0, 1.0, now - 0.1
+        self.assertAlmostEqual(o.status(now)["az"], 200.6, places=6)
+        self.assertAlmostEqual(o.status(now - 0.2)["az"], 200.2, places=6)              # between polls
+
+
+class SharpTurnsNeedMoreThanJitter(unittest.TestCase):
+    """A plane crawling 0.3 deg/s with jittery, gappy fixes (a faint target the tracker keeps losing) used to
+    show many 'sharp turns'. Windows are averaged, legs must beat the scatter, and gaps are not bridged."""
+
+    def _track(self, rate, turn, noise, keep, seed, legs=2, leg_s=4.0, fps=12.5):
+        import random
+        R = random.Random(seed)
+        h, t, az, el, hd = [], 0.0, 200.0, 30.0, 20.0
+        for _ in range(legs):
+            for _ in range(int(leg_s * fps)):
+                t += 1 / fps
+                az += rate / fps * math.cos(math.radians(hd)) / math.cos(math.radians(el))
+                el += rate / fps * math.sin(math.radians(hd))
+                if R.random() < keep:
+                    h.append((t, az + R.gauss(0, noise), el + R.gauss(0, noise)))
+            hd += turn
+        return h
+
+    def test_jittery_straight_tracks_have_no_turns(self):
+        from ufodap import geo
+        for seed in range(20):
+            self.assertEqual(geo.find_sharp_turns(self._track(0.15, 0, 0.02, 0.9, seed, 1, 8), 50, 0.6), [])
+            self.assertEqual(geo.find_sharp_turns(self._track(0.3, 0, 0.04, 0.4, seed, 1, 8), 50, 0.6), [])
+
+    def test_a_gap_is_not_a_turn(self):
+        from ufodap import geo
+        h = [(i * 0.08, 200 + i * 0.008, 30.0) for i in range(60)]
+        h += [(6.0 + i * 0.08, 200.7 + i * 0.008, 30.25) for i in range(60)]   # lost for 1.2 s, back 0.25 deg up
+        self.assertEqual(geo.find_sharp_turns(h, 50, 0.6), [])
+
+    def test_real_turns_are_still_found(self):
+        from ufodap import geo
+        for rate, turn, noise, keep in [(0.3, 90, 0.02, 0.9), (1.0, 60, 0.04, 0.5), (3.0, 90, 0.05, 0.5)]:
+            found = sum(bool(geo.find_sharp_turns(self._track(rate, turn, noise, keep, s), 50, 0.6))
+                        for s in range(20))
+            self.assertGreaterEqual(found, 18, (rate, turn))
+
+
+class SessionSurvivesRestart(unittest.TestCase):
+    """A restart (an update, a crash) used to end the live session; it now carries on."""
+
+    def _mission(self, ddir, sim=False):
+        from ufodap.mission import Mission
+        m = Mission.__new__(Mission)
+        m.data_dir, m.rehearsal, m.live, m.session, m.project = ddir, False, False, None, {"name": "t"}
+        m.daus = [type("D", (), {"id": "cam1", "simulated": sim, "armed": False, "follow": False, "lock": None})()]
+        m.said = []
+        m.say = lambda *a, **k: m.said.append(a)
+        m.notifier = type("N", (), {"send": lambda *a, **k: None})()
+        return m
+
+    def test_resume_keeps_the_session_and_ending_it_clears_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self._mission(d)
+            a.go_live()
+            a.session["events"] += 1
+            a.session["event_ids"].append("EVT-1")
+            a._save_session()
+            b = self._mission(d)                       # the program restarts
+            b._resume_session()
+            self.assertTrue(b.live)
+            self.assertEqual(b.session["id"], a.session["id"])
+            self.assertEqual(b.session["event_ids"], ["EVT-1"])
+            b._write_report = lambda s: None
+            b.standby()
+            c = self._mission(d)
+            c._resume_session()
+            self.assertFalse(c.live)
+
+    def test_a_stale_or_different_setup_does_not_resume(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = self._mission(d)
+            a.go_live()
+            sim = self._mission(d, sim=True)           # a simulated engine on the same data folder
+            sim._resume_session()
+            self.assertFalse(sim.live)
+            p = os.path.join(d, "live_session.json")
+            with open(p) as f:
+                s = json.load(f)
+            s["saved"] -= 3600
+            with open(p, "w") as f:
+                json.dump(s, f)
+            late = self._mission(d)
+            late._resume_session()
+            self.assertFalse(late.live)

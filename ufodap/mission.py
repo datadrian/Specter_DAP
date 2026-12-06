@@ -140,6 +140,7 @@ class Mission:
             d.start()
         self.thread.start()
         self.skyid.start()
+        self._resume_session()
         threading.Thread(target=self._read_focus_modes, daemon=True, name="focus-mode").start()
 
     def _read_focus_modes(self):
@@ -178,25 +179,77 @@ class Mission:
             d.join(timeout=2)
 
     # ---------------------------------------------------------------- live session
-    def go_live(self):
+    # A live session outlives a restart of the program (an update, a crash, a settings reload): it is saved to
+    # data/live_session.json and picked back up when the engine starts again within RESUME_S.
+    RESUME_S = 1800
+
+    def _session_file(self):
+        return os.path.join(self.data_dir, "live_session.json")
+
+    def _session_key(self):
+        return [[d.id, bool(d.simulated)] for d in self.daus]
+
+    def _save_session(self):
+        if self.rehearsal or not self.session:
+            return
+        try:
+            tmp = self._session_file() + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"session": self.session, "saved": time.time(), "cameras": self._session_key()}, f)
+            os.replace(tmp, self._session_file())
+        except OSError as e:
+            log.warning("could not save the live session: %s", e)
+
+    def _resume_session(self):
+        """Go live again with the session that was running when the program stopped, if it stopped recently."""
+        if self.rehearsal or self.live:
+            return
+        try:
+            with open(self._session_file(), encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return
+        s = saved.get("session") or {}
+        age = time.time() - float(saved.get("saved", 0))
+        if not s.get("id") or not 0 <= age <= self.RESUME_S or saved.get("cameras") != self._session_key():
+            return
+        self.go_live(session=s)
+
+    def go_live(self, session=None):
         if self.live:
             return
         t = time.time()
         self.live = True
-        self.session = {"id": "SES-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(
+        resumed = bool(session)
+        self.session = session or {"id": "SES-" + datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime(
             "%Y%m%d-%H%M%SZ"), "start": t, "events": 0, "event_ids": []}
         for d in self.daus:
             d.armed = True
             d.follow = True
+        self._save_session()
+        if resumed:
+            self.say("MC", f"=== LIVE AGAIN === session {self.session['id']} continues after a restart "
+                           f"({self.session['events']} event(s) so far) - detection armed, recording armed", "warn")
+            return
         self.say("MC", f"=== GO LIVE === session {self.session['id']} - project "
                        f"'{self.project.get('name', '')}' - detection armed, recording armed", "warn")
         self.notifier.send("session", "UFO DAP is LIVE", f"{self.project.get('name', '')}: session started, "
                            f"{len(self.daus)} camera(s) armed.", tags="red_circle")
 
-    def standby(self):
+    def standby(self, keep=False):
+        """End the live session. keep=True only pauses it for an engine swap: no report, the session carries on."""
         if not self.live:
             return
         s = self.session
+        if keep:
+            self.live = False
+            for d in self.daus:
+                d.armed = False
+            return
+        try:
+            os.remove(self._session_file())
+        except OSError:
+            pass
         self.live = False
         self.manual_record = False
         for d in self.daus:
@@ -578,6 +631,8 @@ class Mission:
                     import shutil
                     self.last_disk_check = t
                     self.disk_free_gb = shutil.disk_usage(self.data_dir).free / 1e9
+                    if self.live:
+                        self._save_session()  # heartbeat: a restart soon after picks the session back up
                 self._triangulate(t)
                 self._auto_cue(t)
                 self.pair.step(t)
@@ -723,6 +778,7 @@ class Mission:
         if self.session:
             self.session["events"] += 1
             self.session["event_ids"].append(eid)
+            self._save_session()
         for d in self.daus:
             rec.add_camera(d.id, d.preroll())
         self.recorder = rec

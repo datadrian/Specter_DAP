@@ -47,16 +47,21 @@ class App:
                 if rehearsal != self.rehearsal:
                     was_live = False
                 self.rehearsal = rehearsal
+            session = None
             if old:
                 if old.live:
-                    old.standby()
+                    if was_live:   # same sky, new settings: the session carries on
+                        session = old.session
+                        old.standby(keep=True)
+                    else:
+                        old.standby()
                 old.stop()
             self.mission = self._build()
             self.mission.start()
             self.mission.say("SYS", "REHEARSAL MODE - simulated sky, real cameras are not used" if self.rehearsal
                              else "configuration applied, engine restarted")
-            if was_live:
-                self.mission.go_live()
+            if was_live and not self.mission.live:
+                self.mission.go_live(session=session)
             return self.mission
 
     def stop(self):
