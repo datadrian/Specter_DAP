@@ -358,7 +358,9 @@ class Pair:
                     break
                 p = b.cam["ptz"]
                 p["north_offset_deg"] = round((float(p["north_offset_deg"]) + res["d_az"]) % 360.0, 3)
-                p["tilt_offset"] = round(float(p["tilt_offset"]) + res["d_el"], 3)
+                p["level_offset_deg"] = round(float(p.get("level_offset_deg", 0.0)) + res["d_el"], 3)
+                if hasattr(self.m, "alignment_changed"):
+                    self.m.alignment_changed(b)
                 if abs(res["scale"] - 1.0) > 0.005 and abs(pose_b["zoom"] - 1.0) < 0.05:
                     # B shows the scene scale x larger than A: its view is that much narrower than A's
                     p["hfov_wide_deg"] = round(float(pose_a["hfov"]) / res["scale"], 3)

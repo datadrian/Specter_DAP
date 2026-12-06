@@ -17,7 +17,7 @@ from collections import deque
 
 import numpy as np
 
-from . import astro, report
+from . import airfusion, astro, report
 from . import config as cfgmod
 from . import geo
 from .calibrate import Calibrator
@@ -69,6 +69,8 @@ class Mission:
         self.log_lines = deque(maxlen=400)
         self.lock = threading.Lock()
         self.aircraft_cache = []
+        self.air_align = {}         # cam id -> {lock key: how far off a confidently matched aircraft appeared}
+        self.air_aligned_at = {}    # cam id -> when its north / level last changed
         self.hud_state = {}
         self.recording = False
         self.recorder = None
@@ -310,10 +312,11 @@ class Mission:
         if d.simulated:
             return {"ok": False, "error": "alignment applies to real cameras (simulator is already aligned)"}
         p["north_offset_deg"] = round((p["north_offset_deg"] + daz) % 360.0, 3)
-        p["tilt_offset"] = round(p["tilt_offset"] + del_, 3)
+        p["level_offset_deg"] = round(p.get("level_offset_deg", 0.0) + del_, 3)
+        self.alignment_changed(d)
         self.say(d.name, f"aligned to {ref.upper()} (az {az:.2f}, el {el:.2f}): north offset "
-                         f"{p['north_offset_deg']:.2f}, tilt offset {p['tilt_offset']:.2f}")
-        return {"ok": True, "north_offset_deg": p["north_offset_deg"], "tilt_offset": p["tilt_offset"],
+                         f"{p['north_offset_deg']:.2f}, level offset {p['level_offset_deg']:.2f}")
+        return {"ok": True, "north_offset_deg": p["north_offset_deg"], "level_offset_deg": p["level_offset_deg"],
                 "correction": [round(daz, 3), round(del_, 3)]}
 
     def dau(self, cam_id):
@@ -366,12 +369,23 @@ class Mission:
         lat, lon = self.cfg["sites"][dau.site_id]["lat"], self.cfg["sites"][dau.site_id]["lon"]
         ro = {}
         m = self.adsb.match(dau.site_id, lk.az, lk.el, t)
+        moving = None if m else self._moves_with_aircraft(dau, lk, t)
         if m:
             a, sep, rng = m
             ro["aircraft"] = {"result": "MATCH", "detail": f"{a['flight']} {sep:.2f} deg, {rng / 1000:.1f} km, "
                                                            f"{int(a['alt_ft']):,} ft"}
             lk.match = {"flight": a["flight"], "hex": a["hex"], "sep_deg": round(sep, 3), "range_km": round(rng / 1000, 2),
                         "alt_ft": a["alt_ft"]}
+            self._learn_alignment(dau, lk, a, t)
+        elif moving:
+            a, cmp = moving
+            rng = a["sites"][dau.site_id]["range_m"]
+            ro["aircraft"] = {"result": "MATCH", "detail": f"{a['flight']} moves with it, {cmp['sep']:.1f} deg off "
+                                                           f"(camera alignment or feed delay), {rng / 1000:.1f} km, "
+                                                           f"{int(a['alt_ft']):,} ft"}
+            lk.match = {"flight": a["flight"], "hex": a["hex"], "sep_deg": round(cmp["sep"], 3), "by": "motion",
+                        "range_km": round(rng / 1000, 2), "alt_ft": a["alt_ft"]}
+            self._learn_alignment(dau, lk, a, t)
         else:
             n = len(self.aircraft_cache)
             ro["aircraft"] = {"result": "CLEAR", "detail": f"no ADS-B within {self.cfg['adsb']['match_deg']} deg "
@@ -450,12 +464,107 @@ class Mission:
                 self.say(dau.name, f"TGT-{lk.id:03d} classified {cls}")
             lk.classification = cls
             lk.identified_since = t if cls != "UNIDENTIFIED" else None
-        if cls == "UNIDENTIFIED" and self.live and lk.duration > 5 and not getattr(lk, "notified", False):
+        # wait long enough for an aircraft to be recognised by its motion before calling it unidentified
+        if cls == "UNIDENTIFIED" and self.live and lk.duration > 8 and not getattr(lk, "notified", False):
             lk.notified = True
             self.notifier.send("unidentified", f"UNIDENTIFIED target - {dau.name}",
                                f"TGT-{lk.id:03d} at AZ {lk.az:.1f} EL {lk.el:.1f}, {lk.rate[2]:.2f} deg/s, "
                                f"tracked {lk.duration:.0f} s. Not an aircraft, star, planet or known satellite.",
                                priority="high", tags="rotating_light", min_gap=30)
+
+    # ---------------------------------------------------------------- aircraft by motion, and alignment from them
+    @staticmethod
+    def _recent_track(lk, t, span=15.0, most=60):
+        tr = [h for h in lk.azel if t - h[0] <= span]
+        step = max(1, len(tr) // most)
+        return tr[::-1][::step][::-1]
+
+    def _moves_with_aircraft(self, dau, lk, t):
+        """(aircraft, comparison) when the target moves with an ADS-B aircraft beyond the plain match distance."""
+        if not self.aircraft_cache or not lk.azel:
+            return None
+        c = self.cfg["adsb"]
+        gate, min_s = float(c.get("motion_gate_deg", 6.0)), float(c.get("motion_min_s", 3.0))
+        site = self.sites_enu[dau.site_id]
+        track = self._recent_track(lk, t)
+        prev = getattr(lk, "fused_hex", None)
+        if prev:                    # once recognised, keep it while that aircraft stays near
+            a = next((x for x in self.aircraft_cache if x["hex"] == prev), None)
+            cmp = airfusion.compare(track, a, site) if a else None
+            if cmp and cmp["sep"] <= gate + 1.0:
+                return a, cmp
+        if t - getattr(lk, "fused_try_t", 0.0) < 1.0:
+            return None
+        lk.fused_try_t = t
+        a, cmp = airfusion.best_match(track, self.aircraft_cache, dau.site_id, site, gate, min_s)
+        lk.fused_hex = a["hex"] if a else None
+        return (a, cmp) if a else None
+
+    def _learn_alignment(self, dau, lk, a, t):
+        """A plane is a light at a known place: how far off the camera sees it measures the camera's alignment.
+        Keeps, per lock, the cleanest stretch of at least 8 s along which the target followed the aircraft."""
+        if t - getattr(lk, "align_t", 0.0) < 1.0:
+            return
+        lk.align_t = t
+        if t - 12.0 < self.air_aligned_at.get(dau.id, 0.0):    # part of the track was seen before a re-alignment
+            return
+        cmp = airfusion.compare(self._recent_track(lk, t), a, self.sites_enu[dau.site_id])
+        if not cmp or cmp["span_s"] < 8.0 or cmp["scatter"] > 0.3:
+            return
+        ok, _ = airfusion.moves_with(cmp, float(self.cfg["adsb"].get("motion_gate_deg", 6.0)) + 2.0, 8.0)
+        if not ok:
+            return
+        rows = self.air_align.setdefault(dau.id, {})
+        k = f"{lk.id}:{a['hex']}"
+        old = rows.get(k)
+        if old is None or cmp["scatter"] <= old["scatter"] or cmp["span_s"] > old["span_s"] + 4:
+            rows[k] = {"t": t, "hex": a["hex"], "flight": a["flight"], "src": a.get("src", ""),
+                       "d_az": round(cmp["d_az"], 3), "d_el": round(cmp["d_el"], 3), "scatter": round(cmp["scatter"], 3),
+                       "span_s": round(cmp["span_s"], 1), "az": round(cmp["az"], 1), "el": round(cmp["el"], 1)}
+
+    def air_alignment(self, cam_id, t=None):
+        """What the aircraft seen in the last few hours say about this camera's alignment, or None."""
+        t = t or time.time()
+        rows = [r for r in self.air_align.get(cam_id, {}).values() if t - r["t"] < 4 * 3600]
+        if not rows:
+            return None
+        best = {}
+        for r in rows:              # one vote per aircraft: its cleanest pass
+            if r["hex"] not in best or r["scatter"] < best[r["hex"]]["scatter"]:
+                best[r["hex"]] = r
+        v = list(best.values())
+        d_az = float(np.median([r["d_az"] for r in v]))
+        d_el = float(np.median([r["d_el"] for r in v]))
+        spread = max(math.hypot(geo.wrap180(r["d_az"] - d_az) * math.cos(math.radians(r["el"])), r["d_el"] - d_el)
+                     for r in v)
+        return {"planes": len(v), "d_az": round(d_az, 2), "d_el": round(d_el, 2), "spread": round(spread, 2),
+                "flights": [f"{r['flight']} at az {r['az']:.0f} el {r['el']:.0f}" for r in v][:6]}
+
+    def alignment_changed(self, d):
+        """North or level changed: what the aircraft measured was against the old alignment."""
+        self.air_align.pop(d.id, None)
+        self.air_aligned_at[d.id] = time.time()
+
+    def align_aircraft(self, d):
+        """Correct north and level by what the aircraft measured (camera minus ADS-B, taken out)."""
+        est = self.air_alignment(d.id)
+        if not est:
+            return {"ok": False, "error": "no aircraft measured yet: let the camera follow a plane that ADS-B "
+                                          "reports for 10 s or more, then try again"}
+        p = d.cam["ptz"]
+        old = (p["north_offset_deg"], p.get("level_offset_deg", 0.0))
+        p["north_offset_deg"] = round((p["north_offset_deg"] - est["d_az"]) % 360.0, 3)
+        p["level_offset_deg"] = round(p.get("level_offset_deg", 0.0) - est["d_el"], 3)
+        p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.alignment_changed(d)
+        d.sky_fix = None
+        if self.save_config:
+            self.save_config()
+        msg = (f"aligned to {est['planes']} aircraft: north {-est['d_az']:+.2f} deg, level {-est['d_el']:+.2f} deg "
+               f"(north offset {old[0]:.2f} -> {p['north_offset_deg']:.2f}, level {old[1]:.2f} -> "
+               f"{p['level_offset_deg']:.2f})")
+        self.say(d.name, msg)
+        return {"ok": True, "message": msg}
 
     # ---------------------------------------------------------------- fusion loop
     def _loop(self):
@@ -632,7 +741,9 @@ class Mission:
             turns[cam_id] = geo.find_sharp_turns(hist, tc["sharp_turn_deg"], tc["sharp_turn_window_s"])
         targets = list(self.event_targets.values())
         tags = []
-        if any(turns.values()):
+        kept = [x for x in targets if not x.get("rejected")]
+        planes_only = bool(kept) and all((x.get("classification") or "").startswith("AIRCRAFT") for x in kept)
+        if any(turns.values()) and not planes_only:     # a plane's "turns" are the lock wobbling, not the plane
             tags.append("SHARPTURN")
         if len(rec.tri_rows) > 5:
             tags.append("TRI")
@@ -828,6 +939,8 @@ class Mission:
             return self.photo(d, c)
         elif cmd == "star_align":
             return self.star_align(d)
+        elif cmd == "align_aircraft":
+            return self.align_aircraft(d)
         elif cmd == "identify_at":
             t = time.time()
             res = self.skyid.identify(d, float(c["x"]), float(c["y"]), t, self.overlay_objects(d, t))
@@ -892,6 +1005,7 @@ class Mission:
             if cur.state != "done":
                 return {"ok": False, "error": "calibration did not finish"}
             changes = cur.apply()
+            self.alignment_changed(d)
             self.say(d.name, "calibration applied: " + ("; ".join(changes) or "no changes needed"))
             return {"ok": True, "changes": changes}
         elif act == "discard":
@@ -955,7 +1069,7 @@ class Mission:
             ch.append(f"{k}: {p.get(k)} -> {v}")
             p[k] = v
         setv("north_offset_deg", round((p["north_offset_deg"] + d_az) % 360.0, 3))
-        setv("tilt_offset", round(p["tilt_offset"] + d_el, 3))
+        setv("level_offset_deg", round(p.get("level_offset_deg", 0.0) + d_el, 3))
         hf = round(f["hfov_true"], 3)
         z = round(float(pose["zoom"]), 2)
         tab = [list(r) for r in (p.get("zoom_table") or [])]
@@ -971,6 +1085,7 @@ class Mission:
             setv("zoom_table", sorted(tab))
         p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         d.sky_fix = None                               # the pointing it was measured against has changed
+        self.alignment_changed(d)
         if self.save_config:
             self.save_config()
         roll = f.get("rot_deg", 0.0)
@@ -1143,6 +1258,7 @@ class Mission:
             "cal": {k: c.summary() for k, c in self.cal.items()},
             "photo": {k: ph.summary() for k, ph in self.photos.items()},
             "pair": self.pair.state(),
+            "air_align": {d.id: self.air_alignment(d.id, t) for d in self.daus},
             "reports": self.reports[-12:],
             "notify": {"enabled": self.notifier.enabled, "sent": self.notifier.sent, "error": self.notifier.error},
             "adsb_detail": self.adsb.detail,

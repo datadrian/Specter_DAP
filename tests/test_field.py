@@ -1349,3 +1349,104 @@ class RemoteAccess(unittest.TestCase):
         server.LOGIN_TRIES.clear()
         server.WRONG_PINS[:] = [time.time()] * 15                             # many devices guessing
         self.assertEqual(self._login(req, "123456")[0], 429)
+
+
+class LevelKeptApart(unittest.TestCase):
+    """Calibration's angle step refits the raw mapping to the camera's own degree readout. It used to overwrite
+    the level correction that star alignment had put in tilt_offset; level now has its own setting."""
+
+    def _ptz(self, **p):
+        from ufodap.onvif import OnvifPTZ
+        o = OnvifPTZ.__new__(OnvifPTZ)
+        o.p = {"pan_offset": 180.0, "pan_scale": -180.0, "tilt_offset": 37.5, "tilt_scale": -52.5,
+               "north_offset_deg": 91.9, "level_offset_deg": -2.569, "zoom_min_raw": 0.0, **p}
+        o.max_zoom = 25.0
+        return o
+
+    def test_level_moves_the_elevation_and_round_trips(self):
+        o = self._ptz()
+        az, el, _ = o.raw_to_deg(0.1, 0.06, 0.0)
+        self.assertAlmostEqual(el, 37.5 - 52.5 * 0.06 - 2.569, places=6)
+        x, y, _ = o.deg_to_raw(az, el, 1.0)
+        self.assertAlmostEqual(x, 0.1, places=6)
+        self.assertAlmostEqual(y, 0.06, places=6)
+
+    def test_star_result_goes_to_level_not_the_readout_mapping(self):
+        from ufodap import calibrate
+        p = {"pan_offset": 180.0, "pan_scale": -180.0, "tilt_offset": 37.5, "tilt_scale": -52.5,
+             "north_offset_deg": 91.4, "level_offset_deg": 0.0}
+        cal = calibrate.Calibrator.__new__(calibrate.Calibrator)
+        cal.p, cal.result = p, {"stars": {"d_az": 0.5, "d_el": -2.5}}
+        cal.d = type("D", (), {"simulated": False})()
+        cal.true_pose = lambda: (0, 0, 30.0, 1.0)
+        cal.apply()
+        self.assertEqual(p["tilt_offset"], 37.5)
+        self.assertAlmostEqual(p["level_offset_deg"], -2.5)
+        self.assertAlmostEqual(p["north_offset_deg"], 91.9)
+
+
+class AircraftByMotion(unittest.TestCase):
+    SITE = np.zeros(3)
+
+    def _plane(self, t0=1000.0, hx="A12403", e=-9000.0, n=-21000.0):
+        enu = np.array([e, n, 10668.0])
+        vel = geo.dir_from_azel(121.7, 0) * 249.0
+        return {"hex": hx, "flight": hx, "enu": enu, "vel": vel, "t": t0, "src": "SDR", "sites": {"A": {}},
+                "alt_ft": 35000}
+
+    def _seen(self, a, d_az=0.0, d_el=0.0, t0=1000.0, secs=8.0, fps=10, jitter=0.1, seed=3):
+        from ufodap import airfusion
+        rng = np.random.default_rng(seed)
+        ts = t0 + np.arange(0, secs, 1.0 / fps)
+        p = airfusion.predicted(a, self.SITE, ts)
+        return [(float(t), float(az + d_az + rng.normal(0, jitter)), float(el + d_el + rng.normal(0, jitter)))
+                for t, (az, el) in zip(ts, p)]
+
+    def test_a_plane_seen_4_deg_off_is_still_that_plane(self):
+        from ufodap import airfusion
+        a = self._plane()
+        track = self._seen(a, d_az=1.0, d_el=4.0)                   # like tonight: the camera read ~4 deg high
+        got, cmp = airfusion.best_match(track, [a], "A", self.SITE, 6.0, 3.0)
+        self.assertIs(got, a)
+        self.assertAlmostEqual(cmp["d_el"], 4.0, delta=0.15)
+        self.assertAlmostEqual(cmp["d_az"], 1.0, delta=0.2)
+
+    def test_something_moving_differently_near_a_plane_is_not_it(self):
+        from ufodap import airfusion
+        a = self._plane()
+        ts = 1000.0 + np.arange(0, 8, 0.1)
+        az0, el0 = airfusion.predicted(a, self.SITE, [1000.0])[0]
+        track = [(float(t), az0 + 2.0, el0 + 1.0 + 0.4 * (t - 1000.0)) for t in ts]   # climbing, not crossing
+        got, why = airfusion.best_match(track, [a], "A", self.SITE, 6.0, 3.0)
+        self.assertIsNone(got)
+        still = [(float(t), az0 + 3.0, el0) for t in ts]                                # a star, standing still
+        self.assertIsNone(airfusion.best_match(still, [a], "A", self.SITE, 6.0, 3.0)[0])
+
+    def test_a_short_track_waits(self):
+        from ufodap import airfusion
+        a = self._plane()
+        got, why = airfusion.best_match(self._seen(a, d_el=3.0, secs=1.5), [a], "A", self.SITE, 6.0, 3.0)
+        self.assertIsNone(got)
+
+    def test_two_planes_flying_together_is_ambiguous(self):
+        from ufodap import airfusion
+        a, b = self._plane(), self._plane(hx="B00001", e=-9100.0, n=-21050.0)
+        got, why = airfusion.best_match(self._seen(a, d_el=3.0), [a, b], "A", self.SITE, 6.0, 3.0)
+        self.assertIsNone(got)
+        self.assertIn("both fit", why)
+
+    def test_planes_measure_the_alignment(self):
+        from ufodap import mission as mmod
+        m = mmod.Mission.__new__(mmod.Mission)
+        m.cfg = config.load(None)
+        m.sites_enu = {"A": self.SITE}
+        m.air_align, m.air_aligned_at = {}, {}
+        dau = type("D", (), {"id": "cam1", "site_id": "A"})()
+        for k, (hx, e) in enumerate((("P1", -9000.0), ("P2", 6000.0))):
+            a = self._plane(hx=hx, e=e)
+            lk = type("L", (), {"id": k, "azel": self._seen(a, d_az=-0.4, d_el=2.6, secs=12, jitter=0.03)})()
+            m._learn_alignment(dau, lk, a, lk.azel[-1][0])
+        est = m.air_alignment("cam1", 1012.0)
+        self.assertEqual(est["planes"], 2)
+        self.assertAlmostEqual(est["d_el"], 2.6, delta=0.1)
+        self.assertAlmostEqual(est["d_az"], -0.4, delta=0.15)

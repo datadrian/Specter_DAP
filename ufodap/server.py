@@ -345,8 +345,9 @@ def make_handler(app):
                 if h:
                     c["ptz"]["home"].update({"az": round(float(h[0]), 2), "el": round(float(h[1]), 2),
                                              "zoom": round(float(h[2]), 2)})
-                for k in ("north_offset_deg", "tilt_offset"):
-                    c["ptz"][k] = d.cam["ptz"][k]
+                for k in ("north_offset_deg", "level_offset_deg", "tilt_offset"):
+                    if k in d.cam["ptz"]:
+                        c["ptz"][k] = d.cam["ptz"][k]
                 cfgmod.save(app.cfg, app.cfg_path)
             except Exception:
                 log.exception("could not persist pointing for %s", cam_id)

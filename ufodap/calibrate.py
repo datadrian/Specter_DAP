@@ -709,7 +709,7 @@ class Calibrator(threading.Thread):
             ch.append(f"simulated camera is already aligned (measured {st['d_az']:+.2f} / {st['d_el']:+.2f} deg)")
         elif st:
             setv("north_offset_deg", round((p["north_offset_deg"] + st["d_az"]) % 360.0, 3))
-            setv("tilt_offset", round(p["tilt_offset"] + st["d_el"], 3))
+            setv("level_offset_deg", round(p.get("level_offset_deg", 0.0) + st["d_el"], 3))
             p["aligned_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         if set(r) <= {"stars", "sun"}:
             return ch
@@ -726,7 +726,7 @@ class Calibrator(threading.Thread):
         if ratio and "angles" not in r and (ratio < 0 or abs(ratio - 1) > 0.03) and hasattr(self.ptz, "raw"):
             raw_y = self.ptz.raw[1]
             new_scale = round(p["tilt_scale"] * ratio, 3)
-            setv("tilt_offset", round(el_now - new_scale * raw_y, 3))
+            setv("tilt_offset", round(el_now - p.get("level_offset_deg", 0.0) - new_scale * raw_y, 3))
             setv("tilt_scale", new_scale)
         if "zoom" in r:
             setv("zoom_table", r["zoom"]["zoom_table"])

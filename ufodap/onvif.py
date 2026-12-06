@@ -166,7 +166,7 @@ class OnvifPTZ:
     def raw_to_deg(self, x, y, z):
         p = self.p
         pan = p["pan_offset"] + p["pan_scale"] * x
-        tilt = p["tilt_offset"] + p["tilt_scale"] * y
+        tilt = p["tilt_offset"] + p["tilt_scale"] * y + p.get("level_offset_deg", 0.0)
         zmin = p.get("zoom_min_raw", 0.0)
         zf = 1.0 + (self.max_zoom - 1.0) * max(0.0, (z - zmin) / max(1e-6, 1.0 - zmin))
         return (pan + p["north_offset_deg"]) % 360.0, tilt, zf
@@ -176,7 +176,7 @@ class OnvifPTZ:
         pan = geo.wrap180(az - p["north_offset_deg"] - p["pan_offset"]) / p["pan_scale"]
         if abs(pan) > 1:
             pan = geo.wrap180((az - p["north_offset_deg"] - p["pan_offset"]) + 360) / p["pan_scale"]
-        y = (el - p["tilt_offset"]) / p["tilt_scale"]
+        y = (el - p.get("level_offset_deg", 0.0) - p["tilt_offset"]) / p["tilt_scale"]
         zmin = p.get("zoom_min_raw", 0.0)
         z = zmin + (zf - 1.0) / (self.max_zoom - 1.0) * (1.0 - zmin)
         clamp = lambda v, lo, hi: max(lo, min(hi, v))

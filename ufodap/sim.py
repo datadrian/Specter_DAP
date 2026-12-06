@@ -258,7 +258,7 @@ class SimPTZ:
         self.kind = "SIM"
         # Rehearsal of a mis-aligned camera: the picture points sim_pointing_error away from what the head
         # reports, less whatever north / level corrections have been applied since (as on a real head).
-        self._n0, self._t0 = float(p.get("north_offset_deg", 0.0)), float(p.get("tilt_offset", 0.0))
+        self._n0, self._t0 = float(p.get("north_offset_deg", 0.0)), float(p.get("level_offset_deg", 0.0))
 
     def _integrate(self, now):
         dt = min(0.2, max(0.0, now - self.t))
@@ -305,7 +305,7 @@ class SimPTZ:
             return pose
         v = dict(pose)
         v["az"] = (pose["az"] + float(e.get("az", 0.0)) - (float(self.p.get("north_offset_deg", 0.0)) - self._n0)) % 360
-        v["el"] = pose["el"] + float(e.get("el", 0.0)) - (float(self.p.get("tilt_offset", 0.0)) - self._t0)
+        v["el"] = pose["el"] + float(e.get("el", 0.0)) - (float(self.p.get("level_offset_deg", 0.0)) - self._t0)
         return v
 
     def set_rates(self, pan_dps, tilt_dps, zoom_rate=0.0, hold=0.5):

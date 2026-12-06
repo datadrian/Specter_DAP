@@ -97,9 +97,19 @@ Results go to `data/photos/<date>/<time>_<mode>/`: `deep.png` (16-bit), `deep.jp
   it, and the tracking wobble stays small within it. It backs out as soon as the target slips, and goes
   back to the wide view when the lock ends. All of this depends on the camera's **video delay** being
   right (calibration measures it from the picture's own motion; the 5A825 shows ~0.55 s).
-* **Rule-outs**: ADS-B aircraft (by angle, and in 3D once triangulated), moon/sun, slow
+* **Rule-outs**: ADS-B aircraft (by angle, by motion, and in 3D once triangulated), moon/sun, slow
   sidereal-like drift (stars/planets), bird (close and slow), satellite (very high).
   Identified aircraft are followed for `release_identified_s`, then dropped and ignored.
+  *By motion*: a target up to `adsb.motion_gate_deg` (6°) from an aircraft is that aircraft when,
+  over at least `motion_min_s` of track, it crosses the sky in the same direction at the same speed
+  and follows the same path once the steady offset is taken out. The UNIDENTIFIED alert waits 8 s
+  so that this can happen first.
+* **ALIGN TO AIRCRAFT**: an aircraft ADS-B reports is a light at a known place in the sky, so the
+  steady offset from every clean pass of 8 s or more measures the camera's alignment. The button
+  shows how many planes have been measured, lights up when they say the camera is 0.3° or more off,
+  and corrects north and level. North and level are kept in `north_offset_deg` and
+  `level_offset_deg`, apart from the raw angle mapping, so calibration's angle step cannot undo
+  a star, sun or aircraft alignment.
 * **Triangulation**: rays from two sites meet at their closest approach. The fix reports
   altitude, range from each site, speed, miss distance and quality. An unidentified target
   on one DAU automatically cues the other DAU.

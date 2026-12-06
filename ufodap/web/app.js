@@ -225,6 +225,7 @@ function buildCams(daus) {
         <button class="btn" data-v="fs" title="Fill the screen with this camera (Esc to leave)">⛶</button>
         <button class="btn" data-c="star_check" title="Are the dots stars or the sensor? Watches the sky, nudges the camera a little and watches again: stars move with the sky, hot pixels stay put, grain comes and goes. Then sets the night view so the grain stays dark and masks the hot pixels (about 20 s, standby only)">STAR CHECK</button>
         <button class="btn" data-c="star_align" title="Calibrate from the stars in view: north, level and this zoom's true field of view, measured by matching 10+ stars (turn SKY on and hold still on clear sky first)">STAR ALIGN</button>
+        <button class="btn" data-c="align_aircraft" disabled title="Calibrate north and level from the planes this camera has followed: ADS-B says exactly where each one is, so how far off the camera saw it is the camera's alignment error">ALIGN TO AIRCRAFT</button>
         <button class="btn" data-sv title="Full-screen sky: the whole picture with nothing on it. Move the mouse for the controls: overlays, labels, night view, and the long exposures as they build up">SKY VIEW</button>
         <span class="sep"></span>
         <select class="btn" data-phdur title="How long the exposure runs">
@@ -316,6 +317,15 @@ function buildCams(daus) {
       const c = b.dataset.c;
       if (c === "cue") return api("cue", { from: d.id, to: daus[1 - i].id });
       if (c === "star_align") return api(c, { cam: d.id }).then(r => r.ok && toast(r.message));
+      if (c === "align_aircraft") {
+        const a = (S.air_align || {})[d.id];
+        if (!a) return;
+        const msg = `${a.planes} aircraft say this camera reads ${Math.abs(a.d_el).toFixed(2)}° ${a.d_el > 0 ? "high" : "low"} and ` +
+          `${Math.abs(a.d_az).toFixed(2)}° ${a.d_az > 0 ? "right" : "left"}` + (a.planes > 1 ? ` (they agree within ${a.spread.toFixed(2)}°)` : "") +
+          `.\n\n${a.flights.join("\n")}\n\nCorrect north and level by that much?`;
+        if (!confirm(msg)) return;
+        return api(c, { cam: d.id }).then(r => r && (r.ok ? toast(r.message) : toast(r.error)));
+      }
       if (c === "star_check") return api(c, { cam: d.id }).then(r => r.ok && toast("Star check: the camera nudges and comes back (~20 s). The result goes to the log."));
       if (["arm", "follow", "auto_zoom", "debug", "manual", "sky", "sky_all", "sky_const"].includes(c)) return api(c, { cam: d.id, value: !b.classList.contains("on") });
       api(c, { cam: d.id });
@@ -379,6 +389,12 @@ function updateCams() {
       d.manual ? "MANUAL · DRAG TO PAN · SCROLL TO ZOOM · CLICK TO CENTRE" : "CLICK TO DESIGNATE TARGET · SCROLL TO ZOOM";
     $$("[data-ph]", el).forEach(b => b.disabled = b.dataset.ph === "stop" ? !phOn : !!phOn);
     set("arm", d.armed); set("follow", d.follow); set("auto_zoom", d.auto_zoom); set("debug", d.debug); set("sky", !!d.sky); set("sky_all", !!d.sky_all); set("sky_const", !!d.sky_const);
+    const aa = (S.air_align || {})[d.id], ab = $('[data-c="align_aircraft"]', el);
+    if (ab) {
+      const big = aa && Math.hypot(aa.d_az * Math.cos(d.pose.el * Math.PI / 180), aa.d_el) >= 0.3;
+      ab.disabled = !aa;
+      ab.classList.toggle("on", !!big);
+      ab.textContent = aa ? `ALIGN TO AIRCRAFT (${aa.planes})` : "ALIGN TO AIRCRAFT";    }
     const fl = $('[data-fo="lock"]', el);
     if (fl) { fl.classList.toggle("on", d.focus_locked === true); fl.textContent = d.focus_locked == null ? "FOCUS LOCK ?" : "FOCUS LOCK"; }
     $('[data-c="release"]', el).disabled = !d.lock;

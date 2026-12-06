@@ -41,7 +41,10 @@ def _camera(cid, name, site, home_az, password=""):
             "tilt_offset": 0.0,
             "tilt_scale": -132.06,
             "zoom_min_raw": 0.04,
+            # Alignment to the real sky, kept apart from the raw mapping above so that refitting the mapping
+            # to the camera's degree readout (calibration's angle step) cannot wipe it out.
             "north_offset_deg": 0.0,
+            "level_offset_deg": 0.0,
             # +1: a positive speed command turns right / up (ONVIF convention). Calibration flips it if not.
             "pan_rate_sign": 1,
             "tilt_rate_sign": 1,
@@ -183,6 +186,10 @@ DEFAULT = {
         "poll_s": 1.0,
         "radius_km": 60.0,
         "match_deg": 1.5,
+        # A target further off than match_deg is still this aircraft when it moves with it: same direction and
+        # speed across the sky, at a steady offset (camera alignment, feed delay) of up to motion_gate_deg.
+        "motion_gate_deg": 6.0,
+        "motion_min_s": 3.0,
     },
     "rf": {
         # "sim", "rtl_power" (an RTL-SDR on this PC), "msdau" (the SDR in the camera's sensor unit), or "off"
